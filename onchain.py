@@ -43,6 +43,8 @@ R.DB.executescript(
 R.DB.commit()
 
 SRC = R.Source("On-chain wallets")
+CHAIN_HEALTH = {}  # chain -> (ok_count, err_count, last_error)
+ETHERSCAN_IDS = {"ethereum": 1, "arbitrum": 42161, "polygon": 137}  # chains on Etherscan's free tier
 R.SOURCES[SRC.name] = SRC
 CG_CACHE = {}
 
@@ -217,10 +219,17 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
 # ------------------------------------------------------------------ chain pollers
 async def poll_evm(exchange, chain, address, label):
     api, platform = BLOCKSCOUT[chain]
-    d = await R.get(f"{api}?module=account&action=tokentx&address={address}&page=1&offset=50&sort=desc", timeout=15)
+    q = f"module=account&action=tokentx&address={address}&page=1&offset=50&sort=desc"
+    eskey = R.kv_get("key:etherscan")
+    if eskey and chain in ETHERSCAN_IDS:
+        d = await R.get(f"https://api.etherscan.io/v2/api?chainid={ETHERSCAN_IDS[chain]}&{q}&apikey={eskey}", timeout=15)
+    else:
+        d = await R.get(f"{api}?{q}", timeout=15)
     rows = d.get("result") if isinstance(d, dict) else None
+    if isinstance(rows, str) or (isinstance(d, dict) and d.get("message") == "No transactions found"):
+        rows = [] if "No transactions" in str(d.get("message", "")) else rows
     if not isinstance(rows, list):
-        raise RuntimeError(f"{chain}: bad response")
+        raise RuntimeError(f"{chain}: {str(d.get('result') or d)[:80]}")
     name = f"chain:{chain}:{address}"
     seeded = R.source_seeded(name)
     for t in rows:
@@ -286,9 +295,13 @@ async def wallet_loop():
                 elif chain in BLOCKSCOUT:
                     await poll_evm(exchange, chain, address, label)
                 ok += 1
+                h = CHAIN_HEALTH.get(chain, [0, 0, ""])
+                CHAIN_HEALTH[chain] = [h[0] + 1, 0, h[2]]
             except Exception as e:  # noqa: BLE001
                 errors += 1
                 SRC.last_error = f"{chain} {label}: {str(e)[:100]}"
+                h = CHAIN_HEALTH.get(chain, [0, 0, ""])
+                CHAIN_HEALTH[chain] = [h[0], h[1] + 1, str(e)[:60]]
             await asyncio.sleep(0.8)  # stay polite with free APIs
         if ok:
             SRC.ok()
@@ -320,6 +333,10 @@ async def handle_command(text, raw, chat_id, msg_id):
         ws = wallets()
         lines = [f"{len(ws)} exchange wallets watched", ""] + [f"{e} · {c} · {l or a[:10]}" for e, c, a, l in ws[:40]]
         lines.append("\nhelius (solana): " + ("✅ set" if R.kv_get("key:helius") else "❌ not set — /setkey helius YOURKEY"))
+        lines.append("etherscan (eth/arbitrum backup): " + ("✅ set" if R.kv_get("key:etherscan") else "optional — /setkey etherscan YOURKEY"))
+        lines.append("")
+        for ch, (okc, errc, last) in sorted(CHAIN_HEALTH.items()):
+            lines.append(f"{'✅' if errc == 0 else '⚠️'} {ch}: " + ("ok" if errc == 0 else f"failing ({last})"))
         await R.send("\n".join(lines))
         return True
     if cmd == "/addwallet" and len(parts) >= 4:
@@ -336,8 +353,8 @@ async def handle_command(text, raw, chat_id, msg_id):
         return True
     if cmd == "/setkey" and len(parts) >= 3:
         name = parts[1].lower()
-        if name not in ("helius",):
-            await R.send("usage: /setkey helius YOURKEY")
+        if name not in ("helius", "etherscan"):
+            await R.send("usage: /setkey helius YOURKEY  or  /setkey etherscan YOURKEY")
             return True
         R.kv_set("key:" + name, parts[2].strip())
         try:
@@ -355,5 +372,6 @@ HELP = (
     "/unwatch TOKEN · /watchlist\n"
     "/wallets — exchange wallets being watched\n"
     "/addwallet Upbit|Bithumb CHAIN ADDRESS [label]\n"
-    "/setkey helius KEY — enables Solana watching"
+    "/setkey helius KEY — enables Solana watching\n"
+    "/setkey etherscan KEY — backup for Ethereum/Arbitrum"
 )

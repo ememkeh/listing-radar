@@ -313,6 +313,13 @@ def status_text():
             lines.append(f"{state} {s.name}: last ok {ago}s ago")
         else:
             lines.append(f"❌ {s.name}: not working yet — {s.last_error or 'starting'}")
+    try:
+        import onchain
+        bad = [f"{c} ({v[2]})" for c, v in onchain.CHAIN_HEALTH.items() if v[1] > 0]
+        if bad:
+            lines.append("   ⚠️ failing chains: " + ", ".join(bad))
+    except Exception:  # noqa: BLE001
+        pass
     n = DB.execute("SELECT COUNT(*) FROM signals").fetchone()[0]
     lines += ["", f"alerts logged: {n}"]
     return "\n".join(lines)
