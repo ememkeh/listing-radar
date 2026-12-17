@@ -45,8 +45,10 @@ UA = (
 
 UPBIT_NOTICE_URL = "https://api-manager.upbit.com/api/v1/announcements?os=web&page=1&per_page=20&category=trade"
 UPBIT_NOTICE_LINK = "https://upbit.com/service_center/notice?id={id}"
-BITHUMB_NOTICE_URL = "https://feed.bithumb.com/notice"
-BITHUMB_NOTICE_LINK = "https://feed.bithumb.com/notice/{id}"
+# Bithumb's official public notices API (api.bithumb.com/v1/notices redirects here)
+BITHUMB_NOTICE_URL = "https://feed-api.bithumb.com/v1/notices"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+UPDATE_EVERY = int(os.environ.get("UPDATE_EVERY", "300"))
 UPBIT_MARKETS_URL = "https://api.upbit.com/v1/market/all"
 BITHUMB_MARKETS_URL = "https://api.bithumb.com/v1/market/all"
 
@@ -154,17 +156,22 @@ class Source:
         self.errors = 0
         self.warned = False
         self.last_error = ""
+        self.blocked = False  # site refuses us (403); don't spam warnings
 
     def ok(self):
         self.last_ok = time.time()
-        if self.warned:
+        if self.warned or self.blocked:
             self.warned = False
+            self.blocked = False
             asyncio.create_task(send(f"✅ {self.name} watcher is working again."))
         self.errors = 0
 
     def fail(self, err):
         self.errors += 1
         self.last_error = str(err)[:200]
+        if "HTTP 403" in self.last_error:
+            self.blocked = True
+            return
         if self.errors in (1, 5) or self.errors % 50 == 0:
             log.warning("%s error #%d: %s", self.name, self.errors, self.last_error)
         if self.errors >= 30 and not self.warned:
@@ -220,6 +227,8 @@ HELP = (
     "/status — are all 4 watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
     "/test — send a sample alert\n"
+    "/update — pull the latest version now (also checks every 5 min)\n"
+    "/version — which version is running\n"
     "/help — this message\n\n"
     "alert only. it never trades."
 )
@@ -250,6 +259,11 @@ async def telegram_loop():
                     await send(status_text())
                 elif text.startswith("/stats"):
                     await send(stats_text())
+                elif text.startswith("/update"):
+                    await send("checking GitHub for updates…")
+                    await check_update(announce_none=True)
+                elif text.startswith("/version"):
+                    await send(await version())
                 elif text.startswith("/test"):
                     await send(
                         "🧪 TEST ALERT — this is what a real one looks like\n\n"
@@ -271,7 +285,10 @@ def status_text():
     up = int(time.time() - STARTED)
     lines = [f"radar up {up // 3600}h {up % 3600 // 60}m", ""]
     for s in SOURCES.values():
-        if s.last_ok:
+        if s.blocked:
+            note = " (Upbit pair watcher still covers Upbit)" if s.name.startswith("Upbit") else ""
+            lines.append(f"🚫 {s.name}: site blocks servers (403), retrying every 2 min{note}")
+        elif s.last_ok:
             ago = int(time.time() - s.last_ok)
             state = "✅" if ago < 60 else "⚠️"
             lines.append(f"{state} {s.name}: last ok {ago}s ago")
@@ -440,10 +457,7 @@ async def watch_upbit_notices():
     name = "upbit_notice"
     while True:
         try:
-            data = await get(
-                UPBIT_NOTICE_URL,
-                headers={"Accept": "application/json", "Referer": "https://upbit.com/", "Origin": "https://upbit.com"},
-            )
+            data = await get(UPBIT_NOTICE_URL, headers={"Accept": "application/json"})
             items = find_list(data) or []
             if not items:
                 raise RuntimeError("no notices in response")
@@ -462,20 +476,25 @@ async def watch_upbit_notices():
             src.ok()
         except Exception as e:  # noqa: BLE001
             src.fail(e)
-        await asyncio.sleep(POLL_UPBIT_NOTICE * random.uniform(0.85, 1.15))
+        wait = 120 if src.blocked else POLL_UPBIT_NOTICE
+        await asyncio.sleep(wait * random.uniform(0.85, 1.15))
 
 
-BITHUMB_LINK_RE = re.compile(r'href="(?:https://feed\.bithumb\.com)?/notice/(\d+)"[^>]*>(.*?)</a>', re.S)
-TAG_RE = re.compile(r"<[^>]+>")
-
-
-def parse_bithumb(page):
+def parse_bithumb(data):
+    """Bithumb /v1/notices -> [(id, text)], text = categories + title."""
+    rows = data if isinstance(data, list) else find_list(data) or []
     out = []
-    for nid, inner in BITHUMB_LINK_RE.findall(page):
-        text = html.unescape(TAG_RE.sub(" ", inner))
-        text = re.sub(r"\s+", " ", text).strip()
-        if text:
-            out.append((nid, text))
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        title = str(it.get("title", "")).strip()
+        url = str(it.get("pc_url", "") or it.get("url", ""))
+        nid = url.rstrip("/").rsplit("/", 1)[-1] or title
+        cats = it.get("categories") or []
+        if isinstance(cats, str):
+            cats = [cats]
+        if title:
+            out.append((nid, f"[{', '.join(map(str, cats))}] {title}".strip(), url))
     return out
 
 
@@ -484,24 +503,67 @@ async def watch_bithumb_notices():
     name = "bithumb_notice"
     while True:
         try:
-            page = await get(BITHUMB_NOTICE_URL, as_json=False, headers={"Accept": "text/html"})
-            items = parse_bithumb(page)
+            data = await get(BITHUMB_NOTICE_URL, headers={"Accept": "application/json"})
+            items = parse_bithumb(data)
             if not items:
-                raise RuntimeError("no notices parsed from page")
+                raise RuntimeError("no notices in response")
             seeded = source_seeded(name)
-            for nid, title in items:
+            for nid, title, url in items:
                 key = f"{name}:{nid}"
                 if is_seen(key):
                     continue
                 mark_seen(key)
                 if seeded and is_listing_title(title):
                     for sym in symbols_in(title):
-                        await alert("Bithumb", "notice", sym, title, BITHUMB_NOTICE_LINK.format(id=nid), is_krw_title(title))
+                        await alert("Bithumb", "notice", sym, title, url, is_krw_title(title))
             set_seeded(name)
             src.ok()
         except Exception as e:  # noqa: BLE001
             src.fail(e)
-        await asyncio.sleep(POLL_BITHUMB_NOTICE * random.uniform(0.85, 1.15))
+        wait = 120 if src.blocked else POLL_BITHUMB_NOTICE
+        await asyncio.sleep(wait * random.uniform(0.85, 1.15))
+
+
+# ---------------------------------------------------------------- self-update
+async def sh(*args):
+    p = await asyncio.create_subprocess_exec(
+        *args, cwd=APP_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    out, _ = await p.communicate()
+    return p.returncode, out.decode(errors="replace").strip()
+
+
+async def version():
+    _, v = await sh("git", "log", "-1", "--format=%h %s")
+    return v or "unknown"
+
+
+async def check_update(announce_none=False):
+    code, _ = await sh("git", "fetch", "-q", "origin", "main")
+    if code != 0:
+        if announce_none:
+            await send("couldn't reach GitHub to check for updates.")
+        return
+    _, local = await sh("git", "rev-parse", "HEAD")
+    _, remote = await sh("git", "rev-parse", "origin/main")
+    if local == remote:
+        if announce_none:
+            await send(f"already up to date: {await version()}")
+        return
+    await sh("git", "reset", "-q", "--hard", "origin/main")
+    await sh(os.path.join(APP_DIR, "venv", "bin", "pip"), "install", "-q", "-r", "requirements.txt")
+    await send(f"🔄 updated to: {await version()}\nrestarting…")
+    await asyncio.sleep(1)
+    os._exit(0)  # systemd restarts us on the new code
+
+
+async def update_loop():
+    while True:
+        await asyncio.sleep(UPDATE_EVERY)
+        try:
+            await check_update()
+        except Exception as e:  # noqa: BLE001
+            log.warning("update check failed: %s", e)
 
 
 async def watch_markets(exchange, url):
@@ -537,7 +599,7 @@ async def watch_markets(exchange, url):
 
 async def startup_report():
     await asyncio.sleep(20)
-    await send("📡 radar started.\n\n" + status_text())
+    await send(f"📡 radar started — {await version()}\n\n" + status_text())
 
 
 async def main():
@@ -553,6 +615,7 @@ async def main():
         watch_markets("Upbit", UPBIT_MARKETS_URL),
         watch_markets("Bithumb", BITHUMB_MARKETS_URL),
         startup_report(),
+        update_loop(),
     )
 
 
