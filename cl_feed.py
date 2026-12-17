@@ -61,21 +61,26 @@ async def run():
             async with R.SESSION.ws_connect(URL, headers={"X-API-Key": k}, heartbeat=30,
                                             timeout=15) as ws:
                 src.ok()
-                while True:
-                    try:
-                        m = await ws.receive(timeout=40)
-                    except asyncio.TimeoutError:
-                        src.ok()  # pings keep the line alive; no news is fine
-                        continue
-                    if m.type == R.aiohttp.WSMsgType.TEXT:
+
+                async def tick():  # line is alive while open (server pings every 15s)
+                    while not ws.closed:
                         src.ok()
-                        try:
-                            await handle(json.loads(m.data), src)
-                        except Exception as e:  # noqa: BLE001
-                            R.log.warning("cryptolisting msg error: %s", e)
-                    elif m.type in (R.aiohttp.WSMsgType.CLOSED, R.aiohttp.WSMsgType.CLOSING,
-                                    R.aiohttp.WSMsgType.ERROR):
-                        raise RuntimeError(f"closed ({ws.close_code})")
+                        await asyncio.sleep(15)
+
+                ticker = asyncio.create_task(tick())
+                try:
+                    while True:
+                        m = await ws.receive()
+                        if m.type == R.aiohttp.WSMsgType.TEXT:
+                            try:
+                                await handle(json.loads(m.data), src)
+                            except Exception as e:  # noqa: BLE001
+                                R.log.warning("cryptolisting msg error: %s", e)
+                        elif m.type in (R.aiohttp.WSMsgType.CLOSED, R.aiohttp.WSMsgType.CLOSING,
+                                        R.aiohttp.WSMsgType.ERROR, R.aiohttp.WSMsgType.CLOSE):
+                            raise RuntimeError(f"closed ({ws.close_code})")
+                finally:
+                    ticker.cancel()
         except Exception as e:  # noqa: BLE001
             src.fail(e)
             if key() != k:
