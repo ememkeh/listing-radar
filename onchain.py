@@ -284,36 +284,41 @@ async def poll_base(base_wallets):
     if not last:
         R.kv_set("base_seed_until", int(time.time() + 6 * 3600))  # first 6h: just learn what they hold
         last = latest - 30
-    frm = max(last + 1, latest - 1500)
+    frm = max(last + 1, latest - 600)  # never let a backlog grow past ~20 min
     if frm > latest:
         return
     by_addr = {a: (ex, label) for ex, a, label in base_wallets}
     padded = ["0x" + "0" * 24 + a[2:] for a in by_addr]
+    groups = [padded[i:i + 5] for i in range(0, len(padded), 5)]  # free nodes dislike long filters
     seeding = time.time() < int(R.kv_get("base_seed_until", "0"))
-    for direction, topics in (("in", [TRANSFER_TOPIC, None, padded]), ("out", [TRANSFER_TOPIC, padded])):
-        logs = await rpc("eth_getLogs", [{"fromBlock": hex(frm), "toBlock": hex(latest), "topics": topics}])
-        for lg in logs:
-            if len(lg.get("topics", [])) < 3:
-                continue  # not an ERC-20 transfer
-            contract = lg["address"].lower()
-            wallet = ("0x" + lg["topics"][2 if direction == "in" else 1][-40:]).lower()
-            if wallet not in by_addr:
-                continue
-            exchange, label = by_addr[wallet]
-            key = f"held:{exchange}:base:{contract}"
-            if R.is_seen(key):
-                continue
-            R.mark_seen(key)
-            if seeding:
-                continue
-            sym, dec = await token_meta(contract)
-            try:
-                amount = int(lg.get("data", "0x0"), 16) / (10 ** dec)
-            except ValueError:
-                amount = 0
-            await evaluate(exchange, "base", "base", label, contract, sym, direction, amount,
-                           f"https://basescan.org/tx/{lg.get('transactionHash', '')}")
-    R.kv_set("base_last_block", latest)
+    STEP = 100  # free nodes reject wide block ranges (-32602)
+    for start in range(frm, latest + 1, STEP):
+        end = min(start + STEP - 1, latest)
+        for grp in groups:
+            for direction, topics in (("in", [TRANSFER_TOPIC, None, grp]), ("out", [TRANSFER_TOPIC, grp])):
+                logs = await rpc("eth_getLogs", [{"fromBlock": hex(start), "toBlock": hex(end), "topics": topics}])
+                for lg in logs or []:
+                    if len(lg.get("topics", [])) < 3:
+                        continue  # not an ERC-20 transfer
+                    contract = lg["address"].lower()
+                    wallet = ("0x" + lg["topics"][2 if direction == "in" else 1][-40:]).lower()
+                    if wallet not in by_addr:
+                        continue
+                    exchange, label = by_addr[wallet]
+                    key = f"held:{exchange}:base:{contract}"
+                    if R.is_seen(key):
+                        continue
+                    R.mark_seen(key)
+                    if seeding:
+                        continue
+                    sym, dec = await token_meta(contract)
+                    try:
+                        amount = int(lg.get("data", "0x0"), 16) / (10 ** dec)
+                    except ValueError:
+                        amount = 0
+                    await evaluate(exchange, "base", "base", label, contract, sym, direction, amount,
+                                   f"https://basescan.org/tx/{lg.get('transactionHash', '')}")
+        R.kv_set("base_last_block", end)  # save progress chunk by chunk
 
 
 # ------------------------------------------------------------------ chain pollers
