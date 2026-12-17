@@ -183,7 +183,7 @@ class Source:
 
 SOURCES = {
     n: Source(n)
-    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets", "Bithumb wallets")
+    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets", "Bithumb wallets", "Telegram channels")
 }
 
 # symbols currently tradable per exchange (filled by the market watchers)
@@ -292,6 +292,13 @@ def status_text():
     up = int(time.time() - STARTED)
     lines = [f"radar up {up // 3600}h {up % 3600 // 60}m", ""]
     for s in SOURCES.values():
+        if s.name == "Telegram channels":
+            import tg_listener
+            if s.last_ok:
+                lines.append(f"✅ Telegram channels: listening to {', '.join('@' + c for c in tg_listener.CHANNELS)}")
+            else:
+                lines.append(f"➖ Telegram channels: {s.last_error or 'not set up yet'}")
+            continue
         if s.blocked:
             note = " (Upbit pair watcher still covers Upbit)" if s.name.startswith("Upbit") else ""
             lines.append(f"🚫 {s.name}: site blocks servers (403), retrying every 2 min{note}")
@@ -379,7 +386,8 @@ async def check_venues(sym):
 
 # ---------------------------------------------------------------- alerting
 async def alert(exchange, source, sym, title, url, krw):
-    key = f"alert:{exchange}:{source}:{sym}"
+    kind = "announce" if source in ("notice", "telegram") else source
+    key = f"alert:{exchange}:{kind}:{sym}"
     if is_seen(key):
         return
     mark_seen(key)
@@ -405,6 +413,7 @@ async def alert(exchange, source, sym, title, url, krw):
         "notice": "official notice",
         "api": "new trading pair went live (API)",
         "wallet": "Bithumb deposit/withdraw status list (public API)",
+        "telegram": "Telegram channel post",
     }.get(source, source)
     lines = [head, f"${sym}", title, f"source: {src}", f"detected {now_str()}", f"buy on: {venue_line}"]
     if depth:
@@ -650,6 +659,21 @@ async def watch_markets(exchange, url):
         await asyncio.sleep(POLL_MARKETS * random.uniform(0.85, 1.15))
 
 
+async def run_tg_listener():
+    import tg_listener
+    src = SOURCES["Telegram channels"]
+    while True:
+        try:
+            await tg_listener.run(alert, symbols_in, is_krw_title, src, send)
+            if not tg_listener.configured():
+                return
+        except Exception as e:  # noqa: BLE001
+            src.last_ok = None
+            src.last_error = f"error: {str(e)[:120]}"
+            log.warning("telegram listener error: %s", e)
+        await asyncio.sleep(30)
+
+
 async def startup_report():
     await asyncio.sleep(20)
     await send(f"📡 radar started — {await version()}\n\n" + status_text())
@@ -668,6 +692,7 @@ async def main():
         watch_markets("Upbit", UPBIT_MARKETS_URL),
         watch_markets("Bithumb", BITHUMB_MARKETS_URL),
         watch_bithumb_wallets(),
+        run_tg_listener(),
         startup_report(),
         update_loop(),
     )
