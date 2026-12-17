@@ -256,6 +256,9 @@ async def telegram_loop():
                     kv_set("owner_chat_id", chat_id)
                     await send("you're connected ✅ alerts will come here.\n\n" + HELP, chat_id)
                     continue
+                if not owner:
+                    await send("send /start first to connect this chat.", chat_id)
+                    continue
                 if chat_id != owner:
                     await send("this is a private bot.", chat_id)
                     continue
