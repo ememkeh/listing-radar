@@ -22,7 +22,10 @@ python3 -m venv "$APP/venv"
 "$APP/venv/bin/pip" install -q --upgrade pip
 "$APP/venv/bin/pip" install -q -r "$APP/requirements.txt"
 
-if [ ! -s "$APP/.env" ]; then
+if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
+  printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TELEGRAM_BOT_TOKEN" > "$APP/.env"
+  chmod 600 "$APP/.env"
+elif [ ! -s "$APP/.env" ]; then
   echo
   echo "Paste your Telegram bot token from @BotFather, then press Enter."
   echo "(nothing will show while you paste — that's normal)"
