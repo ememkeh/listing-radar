@@ -472,8 +472,8 @@ async def handle_command(text, raw, chat_id, msg_id):
         return True
     if cmd == "/setkey" and len(parts) >= 3:
         name = parts[1].lower()
-        if name not in ("helius", "etherscan"):
-            await R.send("usage: /setkey helius YOURKEY  or  /setkey etherscan YOURKEY")
+        if name not in ("helius", "etherscan", "cryptolisting"):
+            await R.send("usage: /setkey helius|etherscan|cryptolisting YOURKEY")
             return True
         R.kv_set("key:" + name, parts[2].strip())
         try:
@@ -492,5 +492,6 @@ HELP = (
     "/wallets — exchange wallets being watched\n"
     "/addwallet Upbit|Bithumb CHAIN ADDRESS [label]\n"
     "/setkey helius KEY — enables Solana watching\n"
-    "/setkey etherscan KEY — backup for Ethereum/Arbitrum"
+    "/setkey etherscan KEY — backup for Ethereum/Arbitrum\n"
+    "/setkey cryptolisting KEY — real-time Upbit/Bithumb announcement feed"
 )

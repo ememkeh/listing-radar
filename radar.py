@@ -183,7 +183,7 @@ class Source:
 
 SOURCES = {
     n: Source(n)
-    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets", "Bithumb wallets", "Telegram channels")
+    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets", "Bithumb wallets", "Listing feed (cryptolisting)", "Telegram channels")
 }
 
 # symbols currently tradable per exchange (filled by the market watchers)
@@ -303,6 +303,9 @@ def status_text():
                 lines.append(f"✅ Telegram channels: listening to {', '.join('@' + c for c in tg_listener.CHANNELS)}")
             else:
                 lines.append(f"➖ Telegram channels: {s.last_error or 'not set up yet'}")
+            continue
+        if s.name.startswith("Listing feed") and not s.last_ok and "not set up" in s.last_error:
+            lines.append(f"➖ {s.name}: {s.last_error}")
             continue
         if s.blocked:
             note = " (Upbit pair watcher still covers Upbit)" if s.name.startswith("Upbit") else ""
@@ -703,6 +706,7 @@ async def main():
     import sys
     sys.modules.setdefault("radar", sys.modules[__name__])
     import onchain
+    import cl_feed
     log.info("listing radar starting")
     await asyncio.gather(
         telegram_loop(),
@@ -712,6 +716,7 @@ async def main():
         watch_markets("Bithumb", BITHUMB_MARKETS_URL),
         watch_bithumb_wallets(),
         run_tg_listener(),
+        cl_feed.run(),
         onchain.wallet_loop(),
         onchain.watchlist_loop(),
         startup_report(),
