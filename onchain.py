@@ -216,6 +216,83 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
     await R.alert(exchange, tag, sym, title, tx_url, True)
 
 
+# ------------------------------------------------------------------ Base via public RPC (no explorer needed)
+BASE_RPC = os.environ.get("BASE_RPC", "https://mainnet.base.org")
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+TOKEN_META = {}
+
+
+async def rpc(method, params):
+    async with R.SESSION.post(BASE_RPC, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                              timeout=R.aiohttp.ClientTimeout(total=15)) as r:
+        if r.status >= 400:
+            raise RuntimeError(f"base rpc HTTP {r.status}")
+        d = await r.json(content_type=None)
+    if d.get("error"):
+        raise RuntimeError(f"base rpc: {str(d['error'])[:80]}")
+    return d["result"]
+
+
+def _decode_str(hexdata):
+    b = bytes.fromhex(hexdata[2:]) if hexdata and len(hexdata) > 2 else b""
+    if len(b) >= 64:
+        ln = int.from_bytes(b[32:64], "big")
+        return b[64:64 + ln].decode(errors="ignore").strip("\x00")
+    return b.rstrip(b"\x00").decode(errors="ignore")
+
+
+async def token_meta(contract):
+    if contract in TOKEN_META:
+        return TOKEN_META[contract]
+    sym, dec = "", 18
+    try:
+        sym = _decode_str(await rpc("eth_call", [{"to": contract, "data": "0x95d89b41"}, "latest"]))
+        dec = int(await rpc("eth_call", [{"to": contract, "data": "0x313ce567"}, "latest"]), 16)
+    except Exception:  # noqa: BLE001
+        pass
+    TOKEN_META[contract] = (sym, dec)
+    return sym, dec
+
+
+async def poll_base(base_wallets):
+    """One getLogs call for incoming + one for outgoing transfers across all Base wallets."""
+    latest = int(await rpc("eth_blockNumber", []), 16)
+    last = int(R.kv_get("base_last_block", "0"))
+    if not last:
+        R.kv_set("base_seed_until", int(time.time() + 6 * 3600))  # first 6h: just learn what they hold
+        last = latest - 30
+    frm = max(last + 1, latest - 1500)
+    if frm > latest:
+        return
+    by_addr = {a: (ex, label) for ex, a, label in base_wallets}
+    padded = ["0x" + "0" * 24 + a[2:] for a in by_addr]
+    seeding = time.time() < int(R.kv_get("base_seed_until", "0"))
+    for direction, topics in (("in", [TRANSFER_TOPIC, None, padded]), ("out", [TRANSFER_TOPIC, padded])):
+        logs = await rpc("eth_getLogs", [{"fromBlock": hex(frm), "toBlock": hex(latest), "topics": topics}])
+        for lg in logs:
+            if len(lg.get("topics", [])) < 3:
+                continue  # not an ERC-20 transfer
+            contract = lg["address"].lower()
+            wallet = ("0x" + lg["topics"][2 if direction == "in" else 1][-40:]).lower()
+            if wallet not in by_addr:
+                continue
+            exchange, label = by_addr[wallet]
+            key = f"held:{exchange}:base:{contract}"
+            if R.is_seen(key):
+                continue
+            R.mark_seen(key)
+            if seeding:
+                continue
+            sym, dec = await token_meta(contract)
+            try:
+                amount = int(lg.get("data", "0x0"), 16) / (10 ** dec)
+            except ValueError:
+                amount = 0
+            await evaluate(exchange, "base", "base", label, contract, sym, direction, amount,
+                           f"https://basescan.org/tx/{lg.get('transactionHash', '')}")
+    R.kv_set("base_last_block", latest)
+
+
 # ------------------------------------------------------------------ chain pollers
 async def poll_evm(exchange, chain, address, label):
     api, platform = BLOCKSCOUT[chain]
@@ -286,7 +363,20 @@ async def wallet_loop():
         helius = R.kv_get("key:helius")
         ok = errors = 0
         start = time.time()
+        base_ws = [(e, a, l) for e, c, a, l in ws if c == "base"]
+        if base_ws:
+            try:
+                await poll_base(base_ws)
+                ok += 1
+                h = CHAIN_HEALTH.get("base", [0, 0, ""])
+                CHAIN_HEALTH["base"] = [h[0] + 1, 0, ""]
+            except Exception as e:  # noqa: BLE001
+                errors += 1
+                h = CHAIN_HEALTH.get("base", [0, 0, ""])
+                CHAIN_HEALTH["base"] = [h[0], h[1] + 1, str(e)[:60]]
         for exchange, chain, address, label in ws:
+            if chain == "base":
+                continue
             try:
                 if chain == "solana":
                     if not helius:
