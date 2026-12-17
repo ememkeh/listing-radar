@@ -289,7 +289,7 @@ async def wallet_loop():
             except Exception as e:  # noqa: BLE001
                 errors += 1
                 SRC.last_error = f"{chain} {label}: {str(e)[:100]}"
-            await asyncio.sleep(1.2)  # stay polite with free APIs
+            await asyncio.sleep(0.8)  # stay polite with free APIs
         if ok:
             SRC.ok()
         elif errors:

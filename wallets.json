@@ -1,0 +1,212 @@
+[
+ {
+  "exchange": "Upbit",
+  "chain": "ethereum",
+  "address": "0x3fd54596dd569c9b8db54164b03d5b92b3e42610",
+  "label": "Upbit 0x3fd5 (ethereum)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "base",
+  "address": "0x3fd54596dd569c9b8db54164b03d5b92b3e42610",
+  "label": "Upbit 0x3fd5 (base)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "arbitrum",
+  "address": "0x3fd54596dd569c9b8db54164b03d5b92b3e42610",
+  "label": "Upbit 0x3fd5 (arbitrum)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "ethereum",
+  "address": "0x5f233ad557701d5bd2cedf5efcf928ec6b33c56f",
+  "label": "Upbit 0x5f23 (ethereum)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "base",
+  "address": "0x5f233ad557701d5bd2cedf5efcf928ec6b33c56f",
+  "label": "Upbit 0x5f23 (base)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "arbitrum",
+  "address": "0x5f233ad557701d5bd2cedf5efcf928ec6b33c56f",
+  "label": "Upbit 0x5f23 (arbitrum)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "ethereum",
+  "address": "0xe009127c9938631e0841fe3d215e2e806771db68",
+  "label": "Upbit 0xe009 (ethereum)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "base",
+  "address": "0xe009127c9938631e0841fe3d215e2e806771db68",
+  "label": "Upbit 0xe009 (base)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "arbitrum",
+  "address": "0xe009127c9938631e0841fe3d215e2e806771db68",
+  "label": "Upbit 0xe009 (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0x01f93dae651e79125dc6316ea8fd017f12ec0a43",
+  "label": "Bithumb 0x01f9 (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0x01f93dae651e79125dc6316ea8fd017f12ec0a43",
+  "label": "Bithumb 0x01f9 (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0x01f93dae651e79125dc6316ea8fd017f12ec0a43",
+  "label": "Bithumb 0x01f9 (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0x131f001af400d5f212e1894846469fba70f8bcc9",
+  "label": "Bithumb 0x131f (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0x131f001af400d5f212e1894846469fba70f8bcc9",
+  "label": "Bithumb 0x131f (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0x131f001af400d5f212e1894846469fba70f8bcc9",
+  "label": "Bithumb 0x131f (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0x20c1fea90a97b0c32edbe051d166fe18ecf92360",
+  "label": "Bithumb 0x20c1 (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0x20c1fea90a97b0c32edbe051d166fe18ecf92360",
+  "label": "Bithumb 0x20c1 (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0x20c1fea90a97b0c32edbe051d166fe18ecf92360",
+  "label": "Bithumb 0x20c1 (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0x224355fca3e74bbb26ba0972a27c874956346626",
+  "label": "Bithumb 0x2243 (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0x224355fca3e74bbb26ba0972a27c874956346626",
+  "label": "Bithumb 0x2243 (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0x224355fca3e74bbb26ba0972a27c874956346626",
+  "label": "Bithumb 0x2243 (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0x4bccf0b77ea3e66964591bcc903bc294765dc84c",
+  "label": "Bithumb 0x4bcc (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0x4bccf0b77ea3e66964591bcc903bc294765dc84c",
+  "label": "Bithumb 0x4bcc (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0x4bccf0b77ea3e66964591bcc903bc294765dc84c",
+  "label": "Bithumb 0x4bcc (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0x6fcb5ecb369fe4593cfbb8e7967566a408b734ff",
+  "label": "Bithumb 0x6fcb (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0x6fcb5ecb369fe4593cfbb8e7967566a408b734ff",
+  "label": "Bithumb 0x6fcb (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0x6fcb5ecb369fe4593cfbb8e7967566a408b734ff",
+  "label": "Bithumb 0x6fcb (arbitrum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "ethereum",
+  "address": "0xfc0a8c695b107e3c77509b58431f0eed4ddbb6a4",
+  "label": "Bithumb 0xfc0a (ethereum)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "base",
+  "address": "0xfc0a8c695b107e3c77509b58431f0eed4ddbb6a4",
+  "label": "Bithumb 0xfc0a (base)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "arbitrum",
+  "address": "0xfc0a8c695b107e3c77509b58431f0eed4ddbb6a4",
+  "label": "Bithumb 0xfc0a (arbitrum)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "solana",
+  "address": "3TfW6c781P6H63o4csMQ8tXyMUanCJNzcDwZZuBJkdNp",
+  "label": "Upbit 3TfW6 (solana)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "solana",
+  "address": "4jKLswFZ3SW1U6xDbdkuhAFJXg3DEAiv2xTuG4rk7XgY",
+  "label": "Upbit 4jKLs (solana)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "solana",
+  "address": "C5aF3ttnznFuCDZao6pq6ozTxub4ZRKgzCQm6YtqEMMg",
+  "label": "Upbit C5aF3 (solana)"
+ },
+ {
+  "exchange": "Upbit",
+  "chain": "solana",
+  "address": "GNxkxthQxbYjXEBaCDfzymTLRTCEYadpDakhwp8scCkB",
+  "label": "Upbit GNxkx (solana)"
+ },
+ {
+  "exchange": "Bithumb",
+  "chain": "solana",
+  "address": "8Mm46CsqxiyAputDUp2cXHg41HE3BfynTeMBDwzrMZQH",
+  "label": "Bithumb 8Mm46 (solana)"
+ }
+]
