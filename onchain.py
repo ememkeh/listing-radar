@@ -217,20 +217,43 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
 
 
 # ------------------------------------------------------------------ Base via public RPC (no explorer needed)
-BASE_RPC = os.environ.get("BASE_RPC", "https://mainnet.base.org")
+BASE_RPCS = [u for u in os.environ.get("BASE_RPCS", "").split(",") if u] or [
+    "https://base-rpc.publicnode.com",
+    "https://mainnet.base.org",
+    "https://base.llamarpc.com",
+    "https://1rpc.io/base",
+    "https://base.drpc.org",
+]
+BASE_EVERY = int(os.environ.get("BASE_EVERY", "120"))  # seconds between Base checks
+_rpc_i = [0]
+_base_next = [0.0]
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 TOKEN_META = {}
 
 
-async def rpc(method, params):
-    async with R.SESSION.post(BASE_RPC, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+async def _rpc_once(url, method, params):
+    async with R.SESSION.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                               timeout=R.aiohttp.ClientTimeout(total=15)) as r:
         if r.status >= 400:
-            raise RuntimeError(f"base rpc HTTP {r.status}")
+            raise RuntimeError(f"HTTP {r.status}")
         d = await r.json(content_type=None)
     if d.get("error"):
-        raise RuntimeError(f"base rpc: {str(d['error'])[:80]}")
+        raise RuntimeError(str(d["error"])[:80])
     return d["result"]
+
+
+async def rpc(method, params):
+    """Try each public Base node in turn; stick with whichever works."""
+    last = ""
+    for _ in range(len(BASE_RPCS)):
+        url = BASE_RPCS[_rpc_i[0] % len(BASE_RPCS)]
+        try:
+            return await _rpc_once(url, method, params)
+        except Exception as e:  # noqa: BLE001
+            last = f"{url.split('//')[1].split('/')[0]}: {e}"
+            _rpc_i[0] += 1
+            await asyncio.sleep(0.5)
+    raise RuntimeError(f"all base nodes failed ({last})")
 
 
 def _decode_str(hexdata):
@@ -364,7 +387,8 @@ async def wallet_loop():
         ok = errors = 0
         start = time.time()
         base_ws = [(e, a, l) for e, c, a, l in ws if c == "base"]
-        if base_ws:
+        if base_ws and time.time() >= _base_next[0]:
+            _base_next[0] = time.time() + BASE_EVERY
             try:
                 await poll_base(base_ws)
                 ok += 1
