@@ -183,8 +183,12 @@ class Source:
 
 SOURCES = {
     n: Source(n)
-    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets")
+    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets", "Bithumb wallets")
 }
+
+# symbols currently tradable per exchange (filled by the market watchers)
+LISTED = {"Upbit": set(), "Bithumb": set()}
+BITHUMB_ASSETS_URL = "https://api.bithumb.com/public/assetsstatus/multichain/ALL"
 
 SESSION: aiohttp.ClientSession = None
 STARTED = time.time()
@@ -224,7 +228,7 @@ async def send(text, chat_id=None):
 
 HELP = (
     "listing radar 📡\n\n"
-    "/status — are all 4 watchers alive\n"
+    "/status — are all watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
     "/test — send a sample alert\n"
     "/update — pull the latest version now (also checks every 5 min)\n"
@@ -379,7 +383,12 @@ async def alert(exchange, source, sym, title, url, krw):
 
     prices, depth = await check_venues(sym)
     buyable = [n for n, p in prices.items() if p]
-    if krw and buyable:
+    if source == "wallet":
+        head = (
+            f"⏳ EARLY SIGNAL — {exchange} just set up a wallet for this token\n"
+            "not listed yet. could be an upcoming listing (or nothing). small size only."
+        )
+    elif krw and buyable:
         head = f"🟢 {exchange.upper()} LISTING — KRW market"
     elif buyable:
         head = f"🟡 {exchange.upper()} LISTING — BTC/USDT only (smaller moves)"
@@ -389,7 +398,11 @@ async def alert(exchange, source, sym, title, url, krw):
     venue_line = " | ".join(
         f"{n} ✅ {fmt_price(p)}" if p else f"{n} ❌" for n, p in prices.items()
     )
-    src = "official notice" if source == "notice" else "new trading pair went live (API)"
+    src = {
+        "notice": "official notice",
+        "api": "new trading pair went live (API)",
+        "wallet": "Bithumb deposit/withdraw status list (public API)",
+    }.get(source, source)
     lines = [head, f"${sym}", title, f"source: {src}", f"detected {now_str()}", f"buy on: {venue_line}"]
     if depth:
         lines.append(f"bitget ask depth (+2%): ~${depth:,.0f}")
@@ -524,6 +537,42 @@ async def watch_bithumb_notices():
         await asyncio.sleep(wait * random.uniform(0.85, 1.15))
 
 
+async def watch_bithumb_wallets():
+    """Bithumb publishes deposit/withdraw status for every coin it supports.
+    A brand-new coin can appear here while Bithumb is setting up deposits — sometimes
+    before the listing notice. Alert only for coins not already tradable on Bithumb."""
+    src = SOURCES["Bithumb wallets"]
+    name = "bithumb_wallet"
+    while True:
+        try:
+            if not LISTED["Bithumb"]:
+                await asyncio.sleep(2)  # wait until we know what's already listed
+                continue
+            data = await get(BITHUMB_ASSETS_URL)
+            rows = (data or {}).get("data") or []
+            if not isinstance(rows, list) or not rows:
+                raise RuntimeError("bad asset status list")
+            seeded = source_seeded(name)
+            for r in rows:
+                cur = str(r.get("currency", "")).upper()
+                if not cur:
+                    continue
+                key = f"{name}:{cur}"
+                if is_seen(key):
+                    continue
+                mark_seen(key)
+                if seeded and cur not in LISTED["Bithumb"]:
+                    nets = sorted({str(x.get("net_type")) for x in rows if str(x.get("currency", "")).upper() == cur})
+                    title = f"new coin in Bithumb wallet list: {cur} (network: {', '.join(nets)})"
+                    await alert("Bithumb", "wallet", cur, title, "", True)
+            set_seeded(name)
+            src.ok()
+        except Exception as e:  # noqa: BLE001
+            src.fail(e)
+        wait = 120 if src.blocked else 5
+        await asyncio.sleep(wait * random.uniform(0.85, 1.15))
+
+
 # ---------------------------------------------------------------- self-update
 async def sh(*args):
     p = await asyncio.create_subprocess_exec(
@@ -575,6 +624,7 @@ async def watch_markets(exchange, url):
             if not isinstance(data, list) or not data:
                 raise RuntimeError("bad market list")
             seeded = source_seeded(name)
+            LISTED[exchange] = {m.get("market", "").split("-", 1)[-1] for m in data}
             new_by_sym = {}
             for m in data:
                 market = m.get("market", "")
@@ -614,6 +664,7 @@ async def main():
         watch_bithumb_notices(),
         watch_markets("Upbit", UPBIT_MARKETS_URL),
         watch_markets("Bithumb", BITHUMB_MARKETS_URL),
+        watch_bithumb_wallets(),
         startup_report(),
         update_loop(),
     )
