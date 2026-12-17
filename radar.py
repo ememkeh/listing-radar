@@ -1,0 +1,560 @@
+"""
+listing-radar — early alerts for Upbit / Bithumb KRW listings, sent to Telegram.
+
+Sources watched (all public, no exchange keys needed):
+  1. Upbit notice board API         -> the official listing announcement
+  2. Bithumb notice board (feed)    -> the official listing announcement
+  3. Upbit market list API          -> a new trading pair appearing
+  4. Bithumb market list API        -> a new trading pair appearing
+
+For every listing it checks whether you can buy the token on Bitget / Bybit / MEXC,
+shows Bitget order-book depth, then logs the price at +5 / +15 / +60 min so you can
+measure how often the pump actually pays (/stats).
+
+Alert only. It never trades.
+"""
+
+import asyncio
+import html
+import json
+import logging
+import os
+import random
+import re
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
+
+# ---------------------------------------------------------------- config
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+POLL_UPBIT_NOTICE = float(os.environ.get("POLL_UPBIT_NOTICE", "1.5"))
+POLL_BITHUMB_NOTICE = float(os.environ.get("POLL_BITHUMB_NOTICE", "3"))
+POLL_MARKETS = float(os.environ.get("POLL_MARKETS", "3"))
+TRACK_MINUTES = int(os.environ.get("TRACK_MINUTES", "60"))
+
+KST = timezone(timedelta(hours=9))
+LAGOS = timezone(timedelta(hours=1))
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+UPBIT_NOTICE_URL = "https://api-manager.upbit.com/api/v1/announcements?os=web&page=1&per_page=20&category=trade"
+UPBIT_NOTICE_LINK = "https://upbit.com/service_center/notice?id={id}"
+BITHUMB_NOTICE_URL = "https://feed.bithumb.com/notice"
+BITHUMB_NOTICE_LINK = "https://feed.bithumb.com/notice/{id}"
+UPBIT_MARKETS_URL = "https://api.upbit.com/v1/market/all"
+BITHUMB_MARKETS_URL = "https://api.bithumb.com/v1/market/all"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("radar")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+DB = sqlite3.connect(os.path.join(DATA_DIR, "radar.db"))
+DB.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER, exchange TEXT, source TEXT, symbol TEXT, krw INTEGER,
+        title TEXT, url TEXT, venue TEXT,
+        p0 REAL, p5 REAL, p15 REAL, p60 REAL, high REAL, depth2 REAL
+    );
+    """
+)
+DB.commit()
+
+
+def kv_get(k, default=None):
+    row = DB.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return row[0] if row else default
+
+
+def kv_set(k, v):
+    DB.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (k, str(v)))
+    DB.commit()
+
+
+def is_seen(key):
+    return DB.execute("SELECT 1 FROM seen WHERE key=?", (key,)).fetchone() is not None
+
+
+def mark_seen(key):
+    DB.execute("INSERT OR IGNORE INTO seen (key, ts) VALUES (?, ?)", (key, int(time.time())))
+    DB.commit()
+
+
+def source_seeded(name):
+    return kv_get("seeded:" + name) == "1"
+
+
+def set_seeded(name):
+    kv_set("seeded:" + name, "1")
+
+
+# ---------------------------------------------------------------- helpers
+def now_str():
+    n = datetime.now(timezone.utc)
+    return f"{n.astimezone(LAGOS):%H:%M:%S} your time ({n.astimezone(KST):%H:%M:%S} KST)"
+
+
+def pct(a, b):
+    if not a or not b:
+        return None
+    return (b - a) / a * 100
+
+
+def fmt_pct(x):
+    return "n/a" if x is None else f"{x:+.1f}%"
+
+
+def fmt_price(p):
+    if p is None:
+        return "n/a"
+    if p >= 1:
+        return f"${p:,.4f}"
+    return f"${p:.6g}"
+
+
+SYMBOL_RE = re.compile(r"\(([A-Z0-9]{2,15})\)")
+
+
+def symbols_in(title):
+    out = []
+    for s in SYMBOL_RE.findall(title):
+        if s not in ("KRW", "BTC", "USDT") and s not in out:
+            out.append(s)
+    return out
+
+
+def is_listing_title(title):
+    t = title.replace(" ", "")
+    bad = ("종료", "이벤트", "기념", "유의", "에어드랍", "연기", "중단", "점검")
+    if any(b in t for b in bad):
+        return False
+    good = ("신규거래지원", "마켓추가", "디지털자산추가", "원화마켓추가", "거래지원안내")
+    return any(g in t for g in good)
+
+
+def is_krw_title(title):
+    return "KRW" in title.upper() or "원화" in title
+
+
+class Source:
+    """Tracks health of one watcher so we can warn when it breaks."""
+
+    def __init__(self, name):
+        self.name = name
+        self.last_ok = None
+        self.errors = 0
+        self.warned = False
+        self.last_error = ""
+
+    def ok(self):
+        self.last_ok = time.time()
+        if self.warned:
+            self.warned = False
+            asyncio.create_task(send(f"✅ {self.name} watcher is working again."))
+        self.errors = 0
+
+    def fail(self, err):
+        self.errors += 1
+        self.last_error = str(err)[:200]
+        if self.errors in (1, 5) or self.errors % 50 == 0:
+            log.warning("%s error #%d: %s", self.name, self.errors, self.last_error)
+        if self.errors >= 30 and not self.warned:
+            self.warned = True
+            asyncio.create_task(
+                send(f"⚠️ {self.name} watcher keeps failing ({self.errors}x).\nLast error: {self.last_error}")
+            )
+
+
+SOURCES = {
+    n: Source(n)
+    for n in ("Upbit notices", "Bithumb notices", "Upbit markets", "Bithumb markets")
+}
+
+SESSION: aiohttp.ClientSession = None
+STARTED = time.time()
+
+
+async def get(url, as_json=True, headers=None, timeout=6):
+    h = {"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8"}
+    if headers:
+        h.update(headers)
+    async with SESSION.get(url, headers=h, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+        if r.status == 429:
+            raise RuntimeError("rate limited (429)")
+        if r.status >= 400:
+            raise RuntimeError(f"HTTP {r.status}")
+        if as_json:
+            return await r.json(content_type=None)
+        return await r.text()
+
+
+# ---------------------------------------------------------------- telegram
+async def tg(method, **params):
+    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
+    async with SESSION.post(url, json=params, timeout=aiohttp.ClientTimeout(total=40)) as r:
+        return await r.json(content_type=None)
+
+
+async def send(text, chat_id=None):
+    chat_id = chat_id or kv_get("owner_chat_id")
+    if not chat_id:
+        log.info("no owner yet, message not sent: %s", text[:80])
+        return
+    try:
+        await tg("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("telegram send failed: %s", e)
+
+
+HELP = (
+    "listing radar 📡\n\n"
+    "/status — are all 4 watchers alive\n"
+    "/stats — how past alerts performed (+5m / +15m / +60m)\n"
+    "/test — send a sample alert\n"
+    "/help — this message\n\n"
+    "alert only. it never trades."
+)
+
+
+async def telegram_loop():
+    offset = int(kv_get("tg_offset", "0"))
+    while True:
+        try:
+            res = await tg("getUpdates", offset=offset, timeout=25)
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                kv_set("tg_offset", offset)
+                msg = upd.get("message") or {}
+                chat_id = str((msg.get("chat") or {}).get("id", ""))
+                text = (msg.get("text") or "").strip().lower()
+                if not chat_id or not text:
+                    continue
+                owner = kv_get("owner_chat_id")
+                if text.startswith("/start") and not owner:
+                    kv_set("owner_chat_id", chat_id)
+                    await send("you're connected ✅ alerts will come here.\n\n" + HELP, chat_id)
+                    continue
+                if chat_id != owner:
+                    await send("this is a private bot.", chat_id)
+                    continue
+                if text.startswith("/status"):
+                    await send(status_text())
+                elif text.startswith("/stats"):
+                    await send(stats_text())
+                elif text.startswith("/test"):
+                    await send(
+                        "🧪 TEST ALERT — this is what a real one looks like\n\n"
+                        + "🟢 BITHUMB LISTING — KRW market\n$GEN\n"
+                        + "[마켓 추가] 젠레이어(GEN) 원화 마켓 추가\n"
+                        + f"detected {now_str()}\n"
+                        + "buy on: Bitget ✅ $0.0230 | Bybit ❌ | MEXC ✅\n"
+                        + "bitget ask depth (+2%): ~$8,400\n"
+                        + "https://feed.bithumb.com/notice/1656260"
+                    )
+                else:
+                    await send(HELP)
+        except Exception as e:  # noqa: BLE001
+            log.warning("telegram poll error: %s", e)
+            await asyncio.sleep(5)
+
+
+def status_text():
+    up = int(time.time() - STARTED)
+    lines = [f"radar up {up // 3600}h {up % 3600 // 60}m", ""]
+    for s in SOURCES.values():
+        if s.last_ok:
+            ago = int(time.time() - s.last_ok)
+            state = "✅" if ago < 60 else "⚠️"
+            lines.append(f"{state} {s.name}: last ok {ago}s ago")
+        else:
+            lines.append(f"❌ {s.name}: not working yet — {s.last_error or 'starting'}")
+    n = DB.execute("SELECT COUNT(*) FROM signals").fetchone()[0]
+    lines += ["", f"alerts logged: {n}"]
+    return "\n".join(lines)
+
+
+def stats_text():
+    rows = DB.execute(
+        "SELECT ts, exchange, symbol, krw, venue, p0, p5, p15, p60, high FROM signals "
+        "ORDER BY id DESC LIMIT 15"
+    ).fetchall()
+    if not rows:
+        return "no alerts logged yet."
+    lines = ["last alerts — move from alert price (venue)", ""]
+    wins15 = done15 = 0
+    for ts, ex, sym, krw, venue, p0, p5, p15, p60, high in rows:
+        d = datetime.fromtimestamp(ts, LAGOS).strftime("%d %b %H:%M")
+        tag = "KRW" if krw else "BTC/USDT"
+        lines.append(
+            f"{d} {ex} ${sym} ({tag}, {venue or 'not buyable'})\n"
+            f"   5m {fmt_pct(pct(p0, p5))} | 15m {fmt_pct(pct(p0, p15))} | "
+            f"60m {fmt_pct(pct(p0, p60))} | high {fmt_pct(pct(p0, high))}"
+        )
+        if p0 and p15:
+            done15 += 1
+            wins15 += 1 if p15 > p0 * 1.03 else 0
+    if done15:
+        lines += ["", f"up >3% after 15 min: {wins15}/{done15}"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- market checks
+async def bitget_price(sym):
+    d = await get(f"https://api.bitget.com/api/v2/spot/market/tickers?symbol={sym}USDT", timeout=4)
+    rows = d.get("data") or []
+    return float(rows[0]["lastPr"]) if rows else None
+
+
+async def bybit_price(sym):
+    d = await get(f"https://api.bybit.com/v5/market/tickers?category=spot&symbol={sym}USDT", timeout=4)
+    rows = (d.get("result") or {}).get("list") or []
+    return float(rows[0]["lastPrice"]) if rows else None
+
+
+async def mexc_price(sym):
+    d = await get(f"https://api.mexc.com/api/v3/ticker/price?symbol={sym}USDT", timeout=4)
+    return float(d["price"]) if isinstance(d, dict) and d.get("price") else None
+
+
+async def bitget_depth(sym):
+    d = await get(
+        f"https://api.bitget.com/api/v2/spot/market/orderbook?symbol={sym}USDT&type=step0&limit=150",
+        timeout=4,
+    )
+    asks = ((d.get("data") or {}).get("asks")) or []
+    if not asks:
+        return None
+    best = float(asks[0][0])
+    return sum(float(p) * float(q) for p, q in asks if float(p) <= best * 1.02)
+
+
+async def safe(coro):
+    try:
+        return await coro
+    except Exception:  # noqa: BLE001
+        return None
+
+
+VENUES = (("Bitget", bitget_price), ("Bybit", bybit_price), ("MEXC", mexc_price))
+
+
+async def check_venues(sym):
+    prices = await asyncio.gather(*(safe(fn(sym)) for _, fn in VENUES))
+    depth = await safe(bitget_depth(sym))
+    return dict(zip((n for n, _ in VENUES), prices)), depth
+
+
+# ---------------------------------------------------------------- alerting
+async def alert(exchange, source, sym, title, url, krw):
+    key = f"alert:{exchange}:{source}:{sym}"
+    if is_seen(key):
+        return
+    mark_seen(key)
+
+    prices, depth = await check_venues(sym)
+    buyable = [n for n, p in prices.items() if p]
+    if krw and buyable:
+        head = f"🟢 {exchange.upper()} LISTING — KRW market"
+    elif buyable:
+        head = f"🟡 {exchange.upper()} LISTING — BTC/USDT only (smaller moves)"
+    else:
+        head = f"⚪ {exchange.upper()} LISTING — not on Bitget/Bybit/MEXC"
+
+    venue_line = " | ".join(
+        f"{n} ✅ {fmt_price(p)}" if p else f"{n} ❌" for n, p in prices.items()
+    )
+    src = "official notice" if source == "notice" else "new trading pair went live (API)"
+    lines = [head, f"${sym}", title, f"source: {src}", f"detected {now_str()}", f"buy on: {venue_line}"]
+    if depth:
+        lines.append(f"bitget ask depth (+2%): ~${depth:,.0f}")
+    if url:
+        lines.append(url)
+    if buyable:
+        lines.append(f"\nlogging price for {TRACK_MINUTES} min → /stats")
+    await send("\n".join(lines))
+
+    if buyable:
+        venue = buyable[0]
+        cur = DB.execute(
+            "INSERT INTO signals (ts, exchange, source, symbol, krw, title, url, venue, p0, depth2) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (int(time.time()), exchange, source, sym, int(krw), title, url, venue, prices[venue], depth),
+        )
+        DB.commit()
+        asyncio.create_task(track(cur.lastrowid, sym, venue, prices[venue], exchange))
+
+
+async def track(row_id, sym, venue, p0, exchange):
+    fn = dict(VENUES)[venue]
+    start = time.time()
+    high = p0
+    marks = {5: None, 15: None, 60: None}
+    sent15 = False
+    while time.time() - start < TRACK_MINUTES * 60 + 30:
+        await asyncio.sleep(15)
+        p = await safe(fn(sym))
+        if not p:
+            continue
+        high = max(high, p)
+        mins = (time.time() - start) / 60
+        for m in marks:
+            if marks[m] is None and mins >= m:
+                marks[m] = p
+        DB.execute(
+            "UPDATE signals SET p5=?, p15=?, p60=?, high=? WHERE id=?",
+            (marks[5], marks[15], marks[60], high, row_id),
+        )
+        DB.commit()
+        if marks[15] and not sent15:
+            sent15 = True
+            await send(
+                f"⏱ ${sym} ({exchange}) 15 min after alert on {venue}:\n"
+                f"now {fmt_pct(pct(p0, marks[15]))} | high so far {fmt_pct(pct(p0, high))}"
+            )
+
+
+# ---------------------------------------------------------------- watchers
+def find_list(obj):
+    """Upbit's JSON shape isn't documented — find the first list of dicts with a title."""
+    if isinstance(obj, list) and obj and isinstance(obj[0], dict) and "title" in obj[0]:
+        return obj
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found = find_list(v)
+            if found:
+                return found
+    return None
+
+
+async def watch_upbit_notices():
+    src = SOURCES["Upbit notices"]
+    name = "upbit_notice"
+    while True:
+        try:
+            data = await get(
+                UPBIT_NOTICE_URL,
+                headers={"Accept": "application/json", "Referer": "https://upbit.com/", "Origin": "https://upbit.com"},
+            )
+            items = find_list(data) or []
+            if not items:
+                raise RuntimeError("no notices in response")
+            seeded = source_seeded(name)
+            for it in items:
+                nid = str(it.get("id") or it.get("notice_id") or it.get("title"))
+                title = str(it.get("title", ""))
+                key = f"{name}:{nid}"
+                if is_seen(key):
+                    continue
+                mark_seen(key)
+                if seeded and is_listing_title(title):
+                    for sym in symbols_in(title):
+                        await alert("Upbit", "notice", sym, title, UPBIT_NOTICE_LINK.format(id=nid), is_krw_title(title))
+            set_seeded(name)
+            src.ok()
+        except Exception as e:  # noqa: BLE001
+            src.fail(e)
+        await asyncio.sleep(POLL_UPBIT_NOTICE * random.uniform(0.85, 1.15))
+
+
+BITHUMB_LINK_RE = re.compile(r'href="(?:https://feed\.bithumb\.com)?/notice/(\d+)"[^>]*>(.*?)</a>', re.S)
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def parse_bithumb(page):
+    out = []
+    for nid, inner in BITHUMB_LINK_RE.findall(page):
+        text = html.unescape(TAG_RE.sub(" ", inner))
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            out.append((nid, text))
+    return out
+
+
+async def watch_bithumb_notices():
+    src = SOURCES["Bithumb notices"]
+    name = "bithumb_notice"
+    while True:
+        try:
+            page = await get(BITHUMB_NOTICE_URL, as_json=False, headers={"Accept": "text/html"})
+            items = parse_bithumb(page)
+            if not items:
+                raise RuntimeError("no notices parsed from page")
+            seeded = source_seeded(name)
+            for nid, title in items:
+                key = f"{name}:{nid}"
+                if is_seen(key):
+                    continue
+                mark_seen(key)
+                if seeded and is_listing_title(title):
+                    for sym in symbols_in(title):
+                        await alert("Bithumb", "notice", sym, title, BITHUMB_NOTICE_LINK.format(id=nid), is_krw_title(title))
+            set_seeded(name)
+            src.ok()
+        except Exception as e:  # noqa: BLE001
+            src.fail(e)
+        await asyncio.sleep(POLL_BITHUMB_NOTICE * random.uniform(0.85, 1.15))
+
+
+async def watch_markets(exchange, url):
+    src = SOURCES[f"{exchange} markets"]
+    name = f"{exchange.lower()}_market"
+    while True:
+        try:
+            data = await get(url)
+            if not isinstance(data, list) or not data:
+                raise RuntimeError("bad market list")
+            seeded = source_seeded(name)
+            new_by_sym = {}
+            for m in data:
+                market = m.get("market", "")
+                key = f"{name}:{market}"
+                if is_seen(key):
+                    continue
+                mark_seen(key)
+                if seeded and "-" in market:
+                    quote, sym = market.split("-", 1)
+                    entry = new_by_sym.setdefault(sym, {"quotes": [], "name": m.get("english_name", "")})
+                    entry["quotes"].append(quote)
+            for sym, entry in new_by_sym.items():
+                quotes = entry["quotes"]
+                title = f"new pair live: {', '.join(q + '-' + sym for q in quotes)} ({entry['name']})"
+                await alert(exchange, "api", sym, title, "", "KRW" in quotes)
+            set_seeded(name)
+            src.ok()
+        except Exception as e:  # noqa: BLE001
+            src.fail(e)
+        await asyncio.sleep(POLL_MARKETS * random.uniform(0.85, 1.15))
+
+
+async def startup_report():
+    await asyncio.sleep(20)
+    await send("📡 radar started.\n\n" + status_text())
+
+
+async def main():
+    global SESSION
+    if not TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN missing — add it to .env")
+    SESSION = aiohttp.ClientSession()
+    log.info("listing radar starting")
+    await asyncio.gather(
+        telegram_loop(),
+        watch_upbit_notices(),
+        watch_bithumb_notices(),
+        watch_markets("Upbit", UPBIT_MARKETS_URL),
+        watch_markets("Bithumb", BITHUMB_MARKETS_URL),
+        startup_report(),
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
