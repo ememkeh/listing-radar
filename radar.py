@@ -248,7 +248,8 @@ async def telegram_loop():
                 kv_set("tg_offset", offset)
                 msg = upd.get("message") or {}
                 chat_id = str((msg.get("chat") or {}).get("id", ""))
-                text = (msg.get("text") or "").strip().lower()
+                raw = (msg.get("text") or "").strip()
+                text = raw.lower()
                 if not chat_id or not text:
                     continue
                 owner = kv_get("owner_chat_id")
@@ -261,6 +262,9 @@ async def telegram_loop():
                     continue
                 if chat_id != owner:
                     await send("this is a private bot.", chat_id)
+                    continue
+                import onchain
+                if await onchain.handle_command(text, raw, chat_id, msg.get("message_id")):
                     continue
                 if text.startswith("/status"):
                     await send(status_text())
@@ -282,7 +286,8 @@ async def telegram_loop():
                         + "https://feed.bithumb.com/notice/1656260"
                     )
                 else:
-                    await send(HELP)
+                    import onchain
+                    await send(HELP + onchain.HELP)
         except Exception as e:  # noqa: BLE001
             log.warning("telegram poll error: %s", e)
             await asyncio.sleep(5)
@@ -394,7 +399,9 @@ async def alert(exchange, source, sym, title, url, krw):
 
     prices, depth = await check_venues(sym)
     buyable = [n for n, p in prices.items() if p]
-    if source == "wallet":
+    if source.startswith("chain"):
+        head = f"⛓ ON-CHAIN — {exchange} wallet activity (not announced yet)"
+    elif source == "wallet":
         head = (
             f"⏳ EARLY SIGNAL — {exchange} just set up a wallet for this token\n"
             "not listed yet. could be an upcoming listing (or nothing). small size only."
@@ -414,6 +421,8 @@ async def alert(exchange, source, sym, title, url, krw):
         "api": "new trading pair went live (API)",
         "wallet": "Bithumb deposit/withdraw status list (public API)",
         "telegram": "Telegram channel post",
+        "chain_weak": "exchange wallet on-chain", "chain_strong": "exchange wallet on-chain",
+        "chain_vstrong": "exchange wallet on-chain + watchlist",
     }.get(source, source)
     lines = [head, f"${sym}", title, f"source: {src}", f"detected {now_str()}", f"buy on: {venue_line}"]
     if depth:
@@ -684,6 +693,9 @@ async def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN missing — add it to .env")
     SESSION = aiohttp.ClientSession()
+    import sys
+    sys.modules.setdefault("radar", sys.modules[__name__])
+    import onchain
     log.info("listing radar starting")
     await asyncio.gather(
         telegram_loop(),
@@ -693,6 +705,8 @@ async def main():
         watch_markets("Bithumb", BITHUMB_MARKETS_URL),
         watch_bithumb_wallets(),
         run_tg_listener(),
+        onchain.wallet_loop(),
+        onchain.watchlist_loop(),
         startup_report(),
         update_loop(),
     )
