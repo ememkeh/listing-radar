@@ -30,6 +30,7 @@ BLOCKSCOUT = {
 }
 SPAM_RE = re.compile(r"(https?:|www\.|\.com|\.io|\.xyz|\.org|claim|visit|reward|airdrop|voucher|bonus|t\.me|\$)", re.I)
 MIN_DEPOSIT_USD = float(os.environ.get("MIN_DEPOSIT_USD", "100"))
+MIN_TOKEN_VOL_USD = float(os.environ.get("MIN_TOKEN_VOL_USD", "50000"))  # real tokens trade at least this/day
 WALLET_FILE = os.path.join(R.APP_DIR, "wallets.json")
 
 R.DB.executescript(
@@ -146,7 +147,10 @@ async def coingecko_token(platform, contract):
         try:
             d = await R.get(f"https://api.coingecko.com/api/v3/coins/{platform}/contract/{contract}", timeout=10)
             if isinstance(d, dict) and d.get("symbol"):
-                out = (d["symbol"].upper(), d.get("name", ""))
+                md = d.get("market_data") or {}
+                price = (md.get("current_price") or {}).get("usd")
+                vol = (md.get("total_volume") or {}).get("usd") or 0
+                out = (d["symbol"].upper(), d.get("name", ""), price, vol)
             break
         except RuntimeError as e:
             if "429" in str(e):
@@ -179,14 +183,22 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
     if not real:
         R.log.info("chain: %s %s %s not on CoinGecko — dropped", exchange, chain, raw_symbol)
         return
-    sym, name = real
+    sym, name, cg_price, cg_vol = real
     if sym in R.LISTED.get(exchange, set()):
         return
+    if SPAM_RE.search(name or "") or SPAM_RE.search(sym):
+        R.log.info("chain: %s spam name %r — dropped", sym, name)
+        return  # e.g. 'DexData.org' — airdropped phishing ads
+    why_early = watch_reason(sym, exchange)
+    if not why_early and (cg_vol or 0) < MIN_TOKEN_VOL_USD:
+        R.log.info("chain: %s 24h volume $%s < $%s — dropped", sym, cg_vol, MIN_TOKEN_VOL_USD)
+        return  # nobody trades it -> not a listing candidate
     price = None
     for _, fn in R.VENUES:
         price = await R.safe(fn(sym))
         if price:
             break
+    price = price or cg_price
     usd = (amount or 0) * price if price else None
     R.DB.execute(
         "INSERT INTO chain_hits (exchange, chain, contract, ts, direction, usd) VALUES (?,?,?,?,?,?)",
@@ -195,7 +207,7 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
     R.DB.commit()
     hits = recent_hits(exchange, chain, contract.lower())
     outs = sum(1 for d, _ in hits if d == "out")
-    if direction == "in" and usd is not None and usd < MIN_DEPOSIT_USD and len(hits) < 2:
+    if direction == "in" and (usd or 0) < MIN_DEPOSIT_USD and len(hits) < 2 and not why_early:
         return  # dust / tiny user deposit
     why = watch_reason(sym, exchange)
     strong = outs > 0 or len(hits) >= 2
