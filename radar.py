@@ -134,9 +134,20 @@ def symbols_in(title):
     return out
 
 
+def norm_name(n):
+    return re.sub(r"[^0-9a-z가-힣]", "", str(n or "").lower())
+
+
+def LISTED_GONE(exchange, days=3):
+    cut = time.time() - days * 86400
+    rows = DB.execute("SELECT k, v FROM kv WHERE k LIKE ?", (f"gone:{exchange}:%",)).fetchall()
+    return [k.split(":", 2)[2] for k, v in rows if int(v) >= cut]
+
+
 def is_listing_title(title):
     t = title.replace(" ", "")
-    bad = ("종료", "이벤트", "기념", "유의", "에어드랍", "연기", "중단", "점검")
+    bad = ("종료", "이벤트", "기념", "유의", "에어드랍", "연기", "중단", "점검",
+           "변경", "스왑", "리브랜딩", "마이그레이션", "전환", "교체")  # renames / token swaps aren't new listings
     if any(b in t for b in bad):
         return False
     good = ("신규거래지원", "마켓추가", "디지털자산추가", "원화마켓추가", "거래지원안내")
@@ -655,7 +666,19 @@ async def watch_markets(exchange, url):
             if not isinstance(data, list) or not data:
                 raise RuntimeError("bad market list")
             seeded = source_seeded(name)
-            LISTED[exchange] = {m.get("market", "").split("-", 1)[-1] for m in data}
+            now_syms = {m.get("market", "").split("-", 1)[-1] for m in data}
+            # remember every project name ever seen -> symbol, to spot renames (CPOOL -> CLEAR)
+            names = json.loads(kv_get(f"names:{exchange}", "{}"))
+            for m in data:
+                sym_ = m.get("market", "").split("-", 1)[-1]
+                for nm in (m.get("english_name"), m.get("korean_name")):
+                    n = norm_name(nm)
+                    if n and n not in names:
+                        names[n] = sym_
+            prev = LISTED[exchange]
+            for gone in prev - now_syms if prev else ():
+                kv_set(f"gone:{exchange}:{gone}", int(time.time()))
+            LISTED[exchange] = now_syms
             new_by_sym = {}
             for m in data:
                 market = m.get("market", "")
@@ -665,12 +688,33 @@ async def watch_markets(exchange, url):
                 mark_seen(key)
                 if seeded and "-" in market:
                     quote, sym = market.split("-", 1)
-                    entry = new_by_sym.setdefault(sym, {"quotes": [], "name": m.get("english_name", "")})
+                    entry = new_by_sym.setdefault(sym, {"quotes": [], "name": m.get("english_name", ""),
+                                                        "kname": m.get("korean_name", "")})
                     entry["quotes"].append(quote)
             for sym, entry in new_by_sym.items():
                 quotes = entry["quotes"]
-                title = f"new pair live: {', '.join(q + '-' + sym for q in quotes)} ({entry['name']})"
+                old_sym = next((names[n] for n in (norm_name(entry["name"]), norm_name(entry["kname"]))
+                                if n and names.get(n) and names[n] != sym), None)
+                if old_sym is None:  # name changed too: any coin delisted in the last 3 days?
+                    recent = [g for g in LISTED_GONE(exchange) if g != sym]
+                    hint = f"\n⚠️ note: {', '.join(recent)} left {exchange} in the last 3 days — check it's not a rename" if recent else ""
+                else:
+                    hint = None
+                if hint is None:
+                    key = f"rename:{exchange}:{old_sym}:{sym}"
+                    if not is_seen(key):
+                        mark_seen(key)
+                        await send(f"🔁 {exchange}: {old_sym} → {sym} ({entry['name']}) is a RENAME / token swap, "
+                                   f"not a new listing. no pump expected — skipped.")
+                    continue
+                title = f"new pair live: {', '.join(q + '-' + sym for q in quotes)} ({entry['name']}){hint}"
                 await alert(exchange, "api", sym, title, "", "KRW" in quotes)
+            for sym, entry in new_by_sym.items():  # store new names after the check
+                for nm in (entry["name"], entry["kname"]):
+                    n = norm_name(nm)
+                    if n:
+                        names.setdefault(n, sym)
+            kv_set(f"names:{exchange}", json.dumps(names))
             set_seeded(name)
             src.ok()
         except Exception as e:  # noqa: BLE001
