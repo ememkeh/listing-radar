@@ -70,6 +70,16 @@ DB.executescript(
     """
 )
 DB.commit()
+for _col in ("chg5 REAL", "chg15 REAL", "chg60 REAL", "high15 REAL", "pre30 REAL", "status TEXT"):
+    try:
+        DB.execute(f"ALTER TABLE signals ADD COLUMN {_col}")
+    except sqlite3.OperationalError:
+        pass  # already there
+for _n in (5, 15, 60):  # backfill % for alerts logged before this version
+    DB.execute(f"UPDATE signals SET chg{_n} = (p{_n} - p0) / p0 * 100 WHERE chg{_n} IS NULL AND p{_n} IS NOT NULL AND p0 > 0")
+DB.execute("UPDATE signals SET status='done' WHERE status IS NULL AND p60 IS NOT NULL")
+DB.commit()
+PREPUMP_FLAG = float(os.environ.get("PREPUMP_FLAG", "5"))  # % rise in 30 min before alert = "already pumped"
 
 
 def kv_get(k, default=None):
@@ -231,16 +241,25 @@ async def send(text, chat_id=None):
     if not chat_id:
         log.info("no owner yet, message not sent: %s", text[:80])
         return
-    try:
-        await tg("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
-    except Exception as e:  # noqa: BLE001
-        log.warning("telegram send failed: %s", e)
+    chunks, cur = [], ""
+    for line in text.split("\n"):  # Telegram caps messages at 4096 chars
+        if len(cur) + len(line) + 1 > 3900 and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    chunks.append(cur.rstrip("\n"))
+    for c in chunks:
+        try:
+            await tg("sendMessage", chat_id=chat_id, text=c, disable_web_page_preview=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("telegram send failed: %s", e)
 
 
 HELP = (
     "listing radar 📡\n\n"
     "/status — are all watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
+    "/results — last 20 alerts with outcomes + summary (+10% hit rate, avg move, pre-pump flags)\n"
     "/test — send a sample alert\n"
     "/update — pull the latest version now (also checks every 5 min)\n"
     "/version — which version is running\n"
@@ -279,6 +298,8 @@ async def telegram_loop():
                     continue
                 if text.startswith("/status"):
                     await send(status_text())
+                elif text.lower().lstrip("/").startswith("results"):
+                    await send(results_text())
                 elif text.startswith("/stats"):
                     await send(stats_text())
                 elif text.startswith("/update"):
@@ -454,21 +475,27 @@ async def alert(exchange, source, sym, title, url, krw):
         lines.append(f"\nlogging price for {TRACK_MINUTES} min → /stats")
     await send("\n".join(lines))
 
-    if buyable:
-        venue = buyable[0]
+    # ---- result log (never changes the alert itself)
+    venue = buyable[0] if buyable else None
+    try:
         cur = DB.execute(
-            "INSERT INTO signals (ts, exchange, source, symbol, krw, title, url, venue, p0, depth2) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (int(time.time()), exchange, source, sym, int(krw), title, url, venue, prices[venue], depth),
+            "INSERT INTO signals (ts, exchange, source, symbol, krw, title, url, venue, p0, depth2, status) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (int(time.time()), exchange, source, sym, int(krw), title, url, venue,
+             prices[venue] if venue else None, depth, "tracking" if venue else "no price"),
         )
         DB.commit()
-        asyncio.create_task(track(cur.lastrowid, sym, venue, prices[venue], exchange))
+        if venue:
+            asyncio.create_task(track(cur.lastrowid, sym, venue, prices[venue], exchange))
+            asyncio.create_task(log_prepump(cur.lastrowid, sym, venue, prices[venue], time.time()))
+    except Exception as e:  # noqa: BLE001
+        log.warning("result log failed: %s", e)
 
 
 async def track(row_id, sym, venue, p0, exchange):
     fn = dict(VENUES)[venue]
     start = time.time()
-    high = p0
+    high = high15 = p0
     marks = {5: None, 15: None, 60: None}
     sent15 = False
     while time.time() - start < TRACK_MINUTES * 60 + 30:
@@ -476,22 +503,113 @@ async def track(row_id, sym, venue, p0, exchange):
         p = await safe(fn(sym))
         if not p:
             continue
-        high = max(high, p)
         mins = (time.time() - start) / 60
+        high = max(high, p)
+        if mins <= 15.5:
+            high15 = max(high15, p)
         for m in marks:
             if marks[m] is None and mins >= m:
                 marks[m] = p
         DB.execute(
-            "UPDATE signals SET p5=?, p15=?, p60=?, high=? WHERE id=?",
-            (marks[5], marks[15], marks[60], high, row_id),
+            "UPDATE signals SET p5=?, p15=?, p60=?, high=?, high15=?, chg5=?, chg15=?, chg60=?, status=? WHERE id=?",
+            (marks[5], marks[15], marks[60], high, high15,
+             pct(p0, marks[5]), pct(p0, marks[15]), pct(p0, marks[60]),
+             "done" if marks[60] else "tracking", row_id),
         )
         DB.commit()
+        if marks[60]:
+            break
         if marks[15] and not sent15:
             sent15 = True
             await send(
                 f"⏱ ${sym} ({exchange}) 15 min after alert on {venue}:\n"
                 f"now {fmt_pct(pct(p0, marks[15]))} | high so far {fmt_pct(pct(p0, high))}"
             )
+    else:
+        DB.execute("UPDATE signals SET status=? WHERE id=? AND status='tracking'", ("incomplete", row_id))
+        DB.commit()
+
+
+async def candles_1m(venue, sym):
+    """[(open_time_ms, open, close)] oldest first, last ~40 minutes."""
+    if venue == "Bitget":
+        d = await get(f"https://api.bitget.com/api/v2/spot/market/candles?symbol={sym}USDT&granularity=1min&limit=40", timeout=6)
+        rows = [(int(r[0]), float(r[1]), float(r[4])) for r in (d.get("data") or [])]
+    elif venue == "Bybit":
+        d = await get(f"https://api.bybit.com/v5/market/kline?category=spot&symbol={sym}USDT&interval=1&limit=40", timeout=6)
+        rows = [(int(r[0]), float(r[1]), float(r[4])) for r in ((d.get("result") or {}).get("list") or [])]
+    else:
+        d = await get(f"https://api.mexc.com/api/v3/klines?symbol={sym}USDT&interval=1m&limit=40", timeout=6)
+        rows = [(int(r[0]), float(r[1]), float(r[4])) for r in (d if isinstance(d, list) else [])]
+    return sorted(rows)
+
+
+async def log_prepump(row_id, sym, venue, p0, t_alert):
+    """How much had it already moved in the 30 min BEFORE the alert? (is the feed too slow?)"""
+    try:
+        rows = await candles_1m(venue, sym)
+        lo, hi = (t_alert - 30 * 60) * 1000, (t_alert - 60) * 1000
+        window = [r for r in rows if lo <= r[0] <= hi]
+        if not window:
+            return
+        DB.execute("UPDATE signals SET pre30=? WHERE id=?", (pct(window[0][1], p0), row_id))
+        DB.commit()
+    except Exception as e:  # noqa: BLE001
+        log.info("prepump %s: %s", sym, e)
+
+
+def results_text(n=20):
+    rows = DB.execute(
+        "SELECT ts, exchange, source, symbol, venue, p0, chg5, chg15, chg60, high15, pre30, status "
+        "FROM signals ORDER BY id DESC LIMIT ?", (n,)
+    ).fetchall()
+    if not rows:
+        return "no alerts logged yet."
+    kind = lambda src: ("announce" if src in ("notice", "telegram") else "new pair" if src == "api"  # noqa: E731
+                        else "wallet" if src == "wallet" else "on-chain")
+    out = [f"📒 last {len(rows)} alerts — move from price at alert", ""]
+    for ts, ex, src, sym, venue, p0, c5, c15, c60, h15, pre, st in rows:
+        d = datetime.fromtimestamp(ts, LAGOS).strftime("%d %b %H:%M")
+        line = f"{d} · {ex} · ${sym} · {kind(src)}"
+        if not p0:
+            out.append(line + "\n   not buyable at alert — no price")
+            continue
+        peak = pct(p0, h15)
+        line += (f" @ {fmt_price(p0)} ({venue})\n   5m {fmt_pct(c5)} | 15m {fmt_pct(c15)} | 60m {fmt_pct(c60)}"
+                 f" | peak15 {fmt_pct(peak)}")
+        if peak is not None and peak >= 10:
+            line += " 🎯"
+        if pre is not None and pre >= PREPUMP_FLAG:
+            line += f"\n   ⚠️ already +{pre:.1f}% in the 30 min before the alert"
+        if st in ("tracking",):
+            line += " (still tracking)"
+        out.append(line)
+
+    allr = DB.execute("SELECT source, p0, chg5, chg15, chg60, high15, pre30 FROM signals").fetchall()
+    priced = [r for r in allr if r[1]]
+    with15 = [r for r in priced if r[3] is not None]
+    hits = [r for r in priced if r[5] and pct(r[1], r[5]) >= 10]
+    avg = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
+    a5 = avg([r[2] for r in priced if r[2] is not None])
+    a15 = avg([r[3] for r in with15])
+    a60 = avg([r[4] for r in priced if r[4] is not None])
+    pre_flags = [r for r in priced if r[6] is not None and r[6] >= PREPUMP_FLAG]
+    pre_known = [r for r in priced if r[6] is not None]
+    out += ["", "— summary (all time) —",
+            f"total alerts: {len(allr)} ({len(priced)} buyable, {len(allr) - len(priced)} no price)",
+            f"hit +10% within 15 min: {len(hits)}/{len(with15)}" if with15 else "hit +10% within 15 min: n/a yet",
+            f"average move: 5m {fmt_pct(a5)} | 15m {fmt_pct(a15)} | 60m {fmt_pct(a60)}",
+            f"already pumped before alert (≥{PREPUMP_FLAG:.0f}%): {len(pre_flags)}/{len(pre_known)}"]
+    by = {}
+    for r in priced:
+        k = kind(r[0])
+        b = by.setdefault(k, [0, 0])
+        if r[3] is not None:
+            b[1] += 1
+            b[0] += 1 if (r[5] and pct(r[1], r[5]) >= 10) else 0
+    if by:
+        out.append("by type (+10% in 15m): " + " · ".join(f"{k} {w}/{t}" for k, (w, t) in by.items()))
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------- watchers
