@@ -209,6 +209,7 @@ SOURCES = {
 
 # symbols currently tradable per exchange (filled by the market watchers)
 LISTED = {"Upbit": set(), "Bithumb": set()}
+LISTED_NAMES = {"Upbit": set(), "Bithumb": set()}  # project names, to catch GAME vs GAME2 style tickers
 BITHUMB_ASSETS_URL = "https://api.bithumb.com/public/assetsstatus/multichain/ALL"
 
 SESSION: aiohttp.ClientSession = None
@@ -432,7 +433,7 @@ async def check_venues(sym):
 
 
 # ---------------------------------------------------------------- alerting
-async def alert(exchange, source, sym, title, url, krw):
+async def alert(exchange, source, sym, title, url, krw, ref_price=None):
     kind = "announce" if source in ("notice", "telegram") else source
     key = f"alert:{exchange}:{kind}:{sym}"
     if is_seen(key):
@@ -440,6 +441,14 @@ async def alert(exchange, source, sym, title, url, krw):
     mark_seen(key)
 
     prices, depth = await check_venues(sym)
+    wrong = []
+    if ref_price:  # same ticker, different coin? (e.g. MEXC 'GAME' $7 vs GameBuild $0.0007)
+        for n, p in list(prices.items()):
+            if p and not (ref_price / 3 <= p <= ref_price * 3):
+                prices[n] = None
+                wrong.append(n)
+        if wrong and "Bitget" in wrong:
+            depth = None
     buyable = [n for n, p in prices.items() if p]
     if source.startswith("chain"):
         head = f"⛓ ON-CHAIN — {exchange} wallet activity (not announced yet)"
@@ -456,7 +465,8 @@ async def alert(exchange, source, sym, title, url, krw):
         head = f"⚪ {exchange.upper()} LISTING — not on Bitget/Bybit/MEXC"
 
     venue_line = " | ".join(
-        f"{n} ✅ {fmt_price(p)}" if p else f"{n} ❌" for n, p in prices.items()
+        f"{n} ✅ {fmt_price(p)}" if p else (f"{n} ≠ (different coin)" if n in wrong else f"{n} ❌")
+        for n, p in prices.items()
     )
     src = {
         "notice": "official notice",
@@ -797,6 +807,7 @@ async def watch_markets(exchange, url):
             for gone in prev - now_syms if prev else ():
                 kv_set(f"gone:{exchange}:{gone}", int(time.time()))
             LISTED[exchange] = now_syms
+            LISTED_NAMES[exchange] = {norm_name(m.get(f)) for m in data for f in ("english_name", "korean_name")} - {""}
             new_by_sym = {}
             for m in data:
                 market = m.get("market", "")

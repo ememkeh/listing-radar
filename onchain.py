@@ -186,6 +186,9 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
     sym, name, cg_price, cg_vol = real
     if sym in R.LISTED.get(exchange, set()):
         return
+    if R.norm_name(name) in R.LISTED_NAMES.get(exchange, set()):
+        R.log.info("chain: %s (%s) already listed on %s under another ticker — dropped", sym, name, exchange)
+        return
     if SPAM_RE.search(name or "") or SPAM_RE.search(sym):
         R.log.info("chain: %s spam name %r — dropped", sym, name)
         return  # e.g. 'DexData.org' — airdropped phishing ads
@@ -193,12 +196,12 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
     if not why_early and (cg_vol or 0) < MIN_TOKEN_VOL_USD:
         R.log.info("chain: %s 24h volume $%s < $%s — dropped", sym, cg_vol, MIN_TOKEN_VOL_USD)
         return  # nobody trades it -> not a listing candidate
-    price = None
-    for _, fn in R.VENUES:
-        price = await R.safe(fn(sym))
-        if price:
-            break
-    price = price or cg_price
+    price = cg_price  # CoinGecko price is tied to this exact contract; venue tickers can be other coins
+    if not price:
+        for _, fn in R.VENUES:
+            price = await R.safe(fn(sym))
+            if price:
+                break
     usd = (amount or 0) * price if price else None
     R.DB.execute(
         "INSERT INTO chain_hits (exchange, chain, contract, ts, direction, usd) VALUES (?,?,?,?,?,?)",
@@ -225,7 +228,7 @@ async def evaluate(exchange, chain, platform, wallet_label, contract, raw_symbol
         f"transfers in 24h: {len(hits)} (outgoing: {outs})"
         + (f"\n👀 on watchlist: {why}" if why else "")
     )
-    await R.alert(exchange, tag, sym, title, tx_url, True)
+    await R.alert(exchange, tag, sym, title, tx_url, True, ref_price=cg_price)
 
 
 # ------------------------------------------------------------------ Base via public RPC (no explorer needed)
