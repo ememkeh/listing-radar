@@ -10,6 +10,7 @@ Each alert shows:
 - whether the token is buyable on Bitget / Bybit / MEXC
 - Bitget ask depth within +2%
 - KRW market or BTC/USDT only
+- Upbit listings: the token's markets, network and contract address (tap to copy), from the cryptolisting feed. If those details arrive after the alert, they come as a reply to it.
 
 It then logs the price at +5 / +15 / +60 min. Check the results with `/stats`.
 

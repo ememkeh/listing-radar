@@ -237,11 +237,12 @@ async def tg(method, **params):
         return await r.json(content_type=None)
 
 
-async def send(text, chat_id=None):
+async def send(text, chat_id=None, as_html=False, reply_to=None):
+    """Send to Telegram. Returns the message_id of the last chunk sent (or None)."""
     chat_id = chat_id or kv_get("owner_chat_id")
     if not chat_id:
         log.info("no owner yet, message not sent: %s", text[:80])
-        return
+        return None
     chunks, cur = [], ""
     for line in text.split("\n"):  # Telegram caps messages at 4096 chars
         if len(cur) + len(line) + 1 > 3900 and cur:
@@ -249,11 +250,101 @@ async def send(text, chat_id=None):
             cur = ""
         cur += line + "\n"
     chunks.append(cur.rstrip("\n"))
+    last_id = None
     for c in chunks:
         try:
-            await tg("sendMessage", chat_id=chat_id, text=c, disable_web_page_preview=True)
+            params = {"chat_id": chat_id, "text": c, "disable_web_page_preview": True}
+            if as_html:
+                params["parse_mode"] = "HTML"
+            if reply_to:
+                params["reply_to_message_id"] = int(reply_to)
+                params["allow_sending_without_reply"] = True
+            res = await tg("sendMessage", **params)
+            if as_html and not res.get("ok"):  # bad markup? fall back to plain text
+                log.warning("telegram html send failed (%s), retrying as plain text", res.get("description"))
+                params.pop("parse_mode", None)
+                params["text"] = html.unescape(re.sub(r"<[^>]+>", "", c))
+                res = await tg("sendMessage", **params)
+            last_id = ((res or {}).get("result") or {}).get("message_id") or last_id
         except Exception as e:  # noqa: BLE001
             log.warning("telegram send failed: %s", e)
+    return last_id
+
+
+# ---------------------------------------------------------------- token details (contract / network / markets)
+# cryptolisting.ws (Dec 21 2026) sends Upbit token details either inside the announcement
+# ("tokens" field) or in a later "listing_details" message. We keep them per exchange+symbol
+# so the alert can show them, or a follow-up can be sent if the alert already went out.
+DETAILS_MAX_AGE = 6 * 3600   # details older than this belong to some earlier listing
+ALERT_MSG_MAX_AGE = 2 * 3600  # only reply to an alert this recent
+DETAILS_WAIT = 20             # seconds a follow-up waits for an in-flight alert to go out
+
+
+def set_details(exchange, sym, tok):
+    contracts = []
+    for c in tok.get("contracts") or []:
+        if isinstance(c, dict) and c.get("address"):
+            contracts.append({"chain": str(c.get("chain") or ""), "network": str(c.get("network") or ""),
+                              "address": str(c["address"]).strip()})
+    d = {"markets": str(tok.get("markets") or ""), "contracts": contracts, "ts": time.time()}
+    kv_set(f"details:{exchange}:{sym}", json.dumps(d))
+    return d
+
+
+def get_details(exchange, sym):
+    try:
+        d = json.loads(kv_get(f"details:{exchange}:{sym}") or "null")
+    except ValueError:
+        return None
+    if not d or time.time() - float(d.get("ts", 0)) > DETAILS_MAX_AGE:
+        return None
+    return d
+
+
+def details_lines(d):
+    """HTML lines for markets + contracts. Addresses in <code> so a tap copies them."""
+    out = []
+    if d.get("markets"):
+        out.append(f"markets: {html.escape(d['markets'].replace(',', ', '))}")
+    if d.get("contracts"):
+        for c in d["contracts"]:
+            net = c.get("network") or c.get("chain") or "network?"
+            out.append(f"📍 {html.escape(net)}: <code>{html.escape(c['address'])}</code>")
+    else:
+        out.append("📍 contract: none listed (native coin, or not known yet)")
+    return out
+
+
+def _fresh(key, max_age):
+    v = kv_get(key)
+    try:
+        return v and time.time() - float(v.split("|")[0]) <= max_age
+    except ValueError:
+        return False
+
+
+async def post_details(exchange, sym):
+    """Send contract/network/markets as a reply to the alert, unless the alert already showed them."""
+    d = get_details(exchange, sym)
+    if not d:
+        return
+    shown_key, msg_key = f"details_shown:{exchange}:{sym}", f"alertmsg:{exchange}:{sym}"
+    deadline = time.time() + DETAILS_WAIT
+    while time.time() < deadline:
+        if _fresh(shown_key, DETAILS_MAX_AGE):
+            return  # the alert already included them
+        if _fresh(msg_key, ALERT_MSG_MAX_AGE):
+            break   # alert went out without them -> reply to it now
+        await asyncio.sleep(0.5)
+    if _fresh(shown_key, DETAILS_MAX_AGE):
+        return
+    kv_set(shown_key, time.time())
+    reply_to = None
+    if _fresh(msg_key, ALERT_MSG_MAX_AGE):
+        reply_to = kv_get(msg_key).split("|")[1]
+    lines = [f"📍 ${html.escape(sym)} token details ({html.escape(exchange)})"] + details_lines(d)
+    lines.append("always check the contract matches before buying on-chain.")
+    await send("\n".join(lines), as_html=True, reply_to=reply_to)
 
 
 HELP = (
@@ -311,12 +402,17 @@ async def telegram_loop():
                 elif text.startswith("/test"):
                     await send(
                         "🧪 TEST ALERT — this is what a real one looks like\n\n"
-                        + "🟢 BITHUMB LISTING — KRW market\n$GEN\n"
-                        + "[마켓 추가] 젠레이어(GEN) 원화 마켓 추가\n"
-                        + f"detected {now_str()}\n"
+                        + "🟢 UPBIT LISTING — KRW market\n$NOT\n"
+                        + "낫코인(NOT) 신규 거래지원 안내 (KRW, USDT 마켓)\n"
+                        + "source: official notice\n"
+                        + f"detected {html.escape(now_str())}\n"
                         + "buy on: Bitget ✅ $0.0230 | Bybit ❌ | MEXC ✅\n"
+                        + "\n".join(details_lines({"markets": "KRW,USDT", "contracts": [{
+                            "network": "The Open Network",
+                            "address": "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT"}]})) + "\n"
                         + "bitget ask depth (+2%): ~$8,400\n"
-                        + "https://feed.bithumb.com/notice/1656260"
+                        + "(tap the address to copy it)",
+                        as_html=True,
                     )
                 else:
                     import onchain
@@ -450,6 +546,9 @@ async def alert(exchange, source, sym, title, url, krw, ref_price=None):
         if wrong and "Bitget" in wrong:
             depth = None
     buyable = [n for n, p in prices.items() if p]
+    det = get_details(exchange, sym)  # contract / network / markets from the listing feed
+    if det and det.get("markets"):
+        krw = "KRW" in det["markets"].split(",")
     if source.startswith("chain"):
         head = f"⛓ ON-CHAIN — {exchange} wallet activity (not announced yet)"
     elif source == "wallet":
@@ -483,7 +582,13 @@ async def alert(exchange, source, sym, title, url, krw, ref_price=None):
         lines.append(url)
     if buyable:
         lines.append(f"\nlogging price for {TRACK_MINUTES} min → /stats")
-    await send("\n".join(lines))
+    lines = [html.escape(x) for x in lines]
+    if det:
+        lines[6:6] = details_lines(det)  # right under the "buy on" line
+        kv_set(f"details_shown:{exchange}:{sym}", time.time())
+    msg_id = await send("\n".join(lines), as_html=True)
+    if msg_id:
+        kv_set(f"alertmsg:{exchange}:{sym}", f"{time.time()}|{msg_id}")
 
     # ---- result log (never changes the alert itself)
     venue = buyable[0] if buyable else None

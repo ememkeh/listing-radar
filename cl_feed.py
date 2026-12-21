@@ -2,6 +2,9 @@
 
 Set the key from Telegram:  /setkey cryptolisting YOURKEY
 Free 'FreeDelayed' key = full ticker, +240 ms. 'SpeedTrial' key hides the ticker.
+
+Upbit spot listings also carry token details (markets, network, contract address), either in the
+announcement's "tokens" field or in a later "listing_details" message (changelog 2026-12-21).
 """
 import asyncio
 import json
@@ -21,16 +24,53 @@ def key():
     return R.kv_get("key:cryptolisting") or os.environ.get("CL_KEY", "")
 
 
+def _norm_sym(t):
+    t = str(t or "").strip().upper()
+    return t if t and t.isalnum() and len(t) <= 15 else ""
+
+
+def store_tokens(ex, tokens):
+    """Save contract / network / markets per symbol. Returns {SYM: details}."""
+    out = {}
+    for tok in tokens if isinstance(tokens, list) else []:
+        if not isinstance(tok, dict):
+            continue
+        sym = _norm_sym(tok.get("ticker"))
+        if sym:
+            out[sym] = R.set_details(ex, sym, tok)
+    return out
+
+
+def is_krw(title, sym, details, markets):
+    """Feed's market list wins; fall back to reading the title."""
+    d = details.get(sym)
+    if d and d.get("markets"):
+        return "KRW" in d["markets"].split(",")
+    if markets:
+        return "KRW" in str(markets).split(",")
+    return R.is_krw_title(title) or "KRW" in title.upper() or "원화" in title
+
+
 async def handle(msg, src):
-    if not isinstance(msg, dict) or msg.get("type") != "announcement":
+    if not isinstance(msg, dict):
         return
+    mtype = msg.get("type")
     ex = EXCH.get(str(msg.get("publisher", "")).lower())
+    if mtype == "listing_details":  # details that arrive after the announcement
+        if not ex:
+            return
+        for sym in store_tokens(ex, msg.get("tokens")):
+            asyncio.create_task(R.post_details(ex, sym))
+        return
+    if mtype != "announcement":
+        return
     ltype = str(msg.get("listingType", ""))
     if not ex or (ltype not in ALERT_TYPES and ltype not in EARLY_TYPES):
         return
     title = str(msg.get("title") or "")
-    syms = [t.strip().upper() for t in str(msg.get("ticker") or "").split(",")]
-    syms = [s for s in syms if s and s.isalnum() and len(s) <= 15]
+    syms = [_norm_sym(t) for t in str(msg.get("ticker") or "").split(",")]
+    syms = [s for s in syms if s]
+    details = store_tokens(ex, msg.get("tokens"))  # saved first, so the alert can show them
     lag = ""
     try:
         lag = f" · {(time.time() * 1e6 - int(msg['detectedTimestampUs'])) / 1000:.0f} ms after detection"
@@ -45,7 +85,9 @@ async def handle(msg, src):
         if ltype in EARLY_TYPES:
             await R.alert(ex, "wallet", sym, full, "", True)
         else:
-            await R.alert(ex, "notice", sym, full, "", R.is_krw_title(title) or "KRW" in title.upper() or "원화" in title)
+            await R.alert(ex, "notice", sym, full, "", is_krw(title, sym, details, msg.get("markets")))
+        if sym in details:  # alert was a duplicate (another watcher was first)? reply with the details
+            asyncio.create_task(R.post_details(ex, sym))
 
 
 async def run():
