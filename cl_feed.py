@@ -43,6 +43,17 @@ def feedlog_text():
     return "\n".join(out)
 
 
+WS = [None]
+
+
+async def request_test():
+    ws = WS[0]
+    if ws is None or ws.closed:
+        return False
+    await ws.send_str(json.dumps({"type": "test"}))
+    return True
+
+
 def key():
     return R.kv_get("key:cryptolisting") or os.environ.get("CL_KEY", "")
 
@@ -78,7 +89,16 @@ async def handle(msg, src):
     if not isinstance(msg, dict):
         return
     mtype = msg.get("type")
+    if mtype == "heartbeat":
+        return  # liveness only (every 30s)
+    if mtype == "welcome":
+        note("welcome: " + json.dumps({k: v for k, v in msg.items() if k != "type"})[:150])
+        return
     note(f"msg {mtype} {msg.get('publisher', '')} {msg.get('listingType', '')} {msg.get('ticker', '')}")
+    if mtype == "test_announcement":
+        await R.send("🧪 listing feed test OK — the feed reached your server and the bot read it.\n"
+                     f"{msg.get('publisher', '')} · {msg.get('listingType', '')} · {msg.get('ticker', '')}")
+        return
     ex = EXCH.get(str(msg.get("publisher", "")).lower())
     if mtype == "listing_details":  # details that arrive after the announcement
         if not ex:
@@ -126,6 +146,7 @@ async def run():
         try:
             async with R.SESSION.ws_connect(URL, headers={"X-API-Key": k}, autoping=False,
                                             heartbeat=None, timeout=15) as ws:
+                WS[0] = ws
                 src.ok()
                 R.log.info("cryptolisting: connected")
                 note("connected")
@@ -137,11 +158,14 @@ async def run():
                         src.ok()
                     elif m.type == R.aiohttp.WSMsgType.PONG:
                         src.ok()
-                    elif m.type == R.aiohttp.WSMsgType.TEXT:
+                    elif m.type in (R.aiohttp.WSMsgType.TEXT, R.aiohttp.WSMsgType.BINARY):
+                        # cryptolisting sends BINARY frames holding UTF-8 JSON (docs: websocket-api)
                         src.ok()
                         try:
-                            await handle(json.loads(m.data), src)
+                            raw = m.data.decode("utf-8") if isinstance(m.data, (bytes, bytearray)) else m.data
+                            await handle(json.loads(raw), src)
                         except Exception as e:  # noqa: BLE001
+                            note(f"bad frame: {e}")
                             R.log.warning("cryptolisting msg error: %s", e)
                     elif m.type in (R.aiohttp.WSMsgType.CLOSED, R.aiohttp.WSMsgType.CLOSING,
                                     R.aiohttp.WSMsgType.ERROR, R.aiohttp.WSMsgType.CLOSE):

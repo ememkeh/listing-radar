@@ -352,6 +352,7 @@ HELP = (
     "/status — are all watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
     "/venues — which exchange price checks work from the server\n"
+    "/feedtest — ask the listing feed for a test message (end-to-end check)\n"
     "/feedlog — last listing-feed events (connects, drops, messages received)\n"
     "/results — last 20 alerts with outcomes + summary (+10% hit rate, avg move, pre-pump flags)\n"
     "/test — send a sample alert\n"
@@ -394,6 +395,11 @@ async def telegram_loop():
                     await send(status_text())
                 elif text.startswith("/venues"):
                     await send(await venues_text())
+                elif text.startswith("/feedtest"):
+                    import cl_feed
+                    ok = await cl_feed.request_test()
+                    await send("asked the feed for a test message — the reply should land here in a second or two."
+                               if ok else "feed isn't connected right now — check /status and /feedlog.")
                 elif text.startswith("/feedlog"):
                     import cl_feed
                     await send(cl_feed.feedlog_text())
