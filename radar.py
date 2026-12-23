@@ -352,6 +352,8 @@ HELP = (
     "/status — are all watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
     "/venues — which exchange price checks work from the server\n"
+    "/paper — paper-trading scoreboard (simulated buys on Bitget/MEXC/Gate)\n"
+    "/paperset — change paper settings (size, cap, tp, sl, hold)\n"
     "/feedtest — ask the listing feed for a test message (end-to-end check)\n"
     "/feedlog — last listing-feed events (connects, drops, messages received)\n"
     "/results — last 20 alerts with outcomes + summary (+10% hit rate, avg move, pre-pump flags)\n"
@@ -395,6 +397,9 @@ async def telegram_loop():
                     await send(status_text())
                 elif text.startswith("/venues"):
                     await send(await venues_text())
+                elif text.startswith("/paper"):
+                    import paper
+                    await paper.handle_command(text)
                 elif text.startswith("/feedtest"):
                     import cl_feed
                     ok = await cl_feed.request_test()
@@ -575,6 +580,7 @@ async def check_venues(sym):
 
 # ---------------------------------------------------------------- alerting
 async def alert(exchange, source, sym, title, url, krw, ref_price=None):
+    t_detect = time.time()
     kind = "announce" if source in ("notice", "telegram") else source
     key = f"alert:{exchange}:{kind}:{sym}"
     if is_seen(key):
@@ -650,6 +656,14 @@ async def alert(exchange, source, sym, title, url, krw, ref_price=None):
             asyncio.create_task(log_prepump(cur.lastrowid, sym, venue, prices[venue], time.time()))
     except Exception as e:  # noqa: BLE001
         log.warning("result log failed: %s", e)
+
+    if source in ("notice", "api"):  # paper trading (simulation only, no orders)
+        try:
+            import paper
+            asyncio.create_task(paper.on_listing(exchange, "announcement" if source == "notice" else "pair opened",
+                                                 sym, krw, t_detect))
+        except Exception as e:  # noqa: BLE001
+            log.warning("paper hook: %s", e)
 
 
 async def track(row_id, sym, venue, p0, exchange):
