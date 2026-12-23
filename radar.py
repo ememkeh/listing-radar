@@ -351,6 +351,7 @@ HELP = (
     "listing radar 📡\n\n"
     "/status — are all watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
+    "/venues — which exchange price checks work from the server\n"
     "/feedlog — last listing-feed events (connects, drops, messages received)\n"
     "/results — last 20 alerts with outcomes + summary (+10% hit rate, avg move, pre-pump flags)\n"
     "/test — send a sample alert\n"
@@ -391,6 +392,8 @@ async def telegram_loop():
                     continue
                 if text.startswith("/status"):
                     await send(status_text())
+                elif text.startswith("/venues"):
+                    await send(await venues_text())
                 elif text.startswith("/feedlog"):
                     import cl_feed
                     await send(cl_feed.feedlog_text())
@@ -523,7 +526,34 @@ async def safe(coro):
         return None
 
 
-VENUES = (("Bitget", bitget_price), ("Bybit", bybit_price), ("MEXC", mexc_price))
+async def binance_price(sym):
+    d = await get(f"https://api.binance.com/api/v3/ticker/price?symbol={sym}USDT", timeout=4)
+    return float(d["price"]) if isinstance(d, dict) and d.get("price") else None
+
+
+async def okx_price(sym):
+    d = await get(f"https://www.okx.com/api/v5/market/ticker?instId={sym}-USDT", timeout=4)
+    rows = d.get("data") or [] if isinstance(d, dict) else []
+    return float(rows[0]["last"]) if rows and rows[0].get("last") else None
+
+
+async def gate_price(sym):
+    d = await get(f"https://api.gateio.ws/api/v4/spot/tickers?currency_pair={sym}_USDT", timeout=4)
+    return float(d[0]["last"]) if isinstance(d, list) and d and d[0].get("last") else None
+
+
+# your exchanges first (alerts track price on the first one that has it), then extra places to buy
+VENUES = (("Bitget", bitget_price), ("Bybit", bybit_price), ("MEXC", mexc_price),
+          ("Binance", binance_price), ("OKX", okx_price), ("Gate", gate_price))
+
+
+async def venues_text():
+    """Which exchange APIs answer from this server (tested with BTC)."""
+    res = await asyncio.gather(*(safe(fn("BTC")) for _, fn in VENUES))
+    lines = ["🏦 exchange price checks from this server (BTC test)", ""]
+    for (n, _), p in zip(VENUES, res):
+        lines.append(f"{'✅' if p else '❌'} {n}" + (f": ${p:,.0f}" if p else ": no answer — blocked or down"))
+    return "\n".join(lines)
 
 
 async def check_venues(sym):
@@ -565,7 +595,7 @@ async def alert(exchange, source, sym, title, url, krw, ref_price=None):
     elif buyable:
         head = f"🟡 {exchange.upper()} LISTING — BTC/USDT only (smaller moves)"
     else:
-        head = f"⚪ {exchange.upper()} LISTING — not on Bitget/Bybit/MEXC"
+        head = f"⚪ {exchange.upper()} LISTING — not on any tracked exchange"
 
     venue_line = " | ".join(
         f"{n} ✅ {fmt_price(p)}" if p else (f"{n} ≠ (different coin)" if n in wrong else f"{n} ❌")
@@ -657,6 +687,15 @@ async def candles_1m(venue, sym):
     elif venue == "Bybit":
         d = await get(f"https://api.bybit.com/v5/market/kline?category=spot&symbol={sym}USDT&interval=1&limit=40", timeout=6)
         rows = [(int(r[0]), float(r[1]), float(r[4])) for r in ((d.get("result") or {}).get("list") or [])]
+    elif venue == "Binance":
+        d = await get(f"https://api.binance.com/api/v3/klines?symbol={sym}USDT&interval=1m&limit=40", timeout=6)
+        rows = [(int(r[0]), float(r[1]), float(r[4])) for r in (d if isinstance(d, list) else [])]
+    elif venue == "OKX":
+        d = await get(f"https://www.okx.com/api/v5/market/candles?instId={sym}-USDT&bar=1m&limit=40", timeout=6)
+        rows = [(int(r[0]), float(r[1]), float(r[4])) for r in (d.get("data") or [])]
+    elif venue == "Gate":  # [t_sec, quote_vol, close, high, low, open, ...]
+        d = await get(f"https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair={sym}_USDT&interval=1m&limit=40", timeout=6)
+        rows = [(int(r[0]) * 1000, float(r[5]), float(r[2])) for r in (d if isinstance(d, list) else [])]
     else:
         d = await get(f"https://api.mexc.com/api/v3/klines?symbol={sym}USDT&interval=1m&limit=40", timeout=6)
         rows = [(int(r[0]), float(r[1]), float(r[4])) for r in (d if isinstance(d, list) else [])]
