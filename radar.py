@@ -467,7 +467,10 @@ def status_text():
             state = "✅" if ago < 60 else "⚠️"
             lines.append(f"{state} {s.name}: last ok {ago}s ago")
         else:
-            lines.append(f"❌ {s.name}: not working yet — {s.last_error or 'starting'}")
+            if not s.last_error and time.time() - STARTED < 300:
+                lines.append(f"⏳ {s.name}: first scan running")
+            else:
+                lines.append(f"❌ {s.name}: not working yet — {s.last_error or 'starting'}")
     try:
         import onchain
         bad = [f"{c} ({v[2]})" for c, v in onchain.CHAIN_HEALTH.items() if v[1] > 0]
@@ -944,7 +947,9 @@ async def check_update(announce_none=False):
         return
     await sh("git", "reset", "-q", "--hard", "origin/main")
     await sh(os.path.join(APP_DIR, "venv", "bin", "pip"), "install", "-q", "-r", "requirements.txt")
-    await send(f"🔄 updated to: {await version()}\nrestarting…")
+    mid = await send(f"🔄 updated to: {await version()}\nrestarting…")
+    if mid:
+        kv_set("delete_after_restart", mid)  # the new process removes it
     await asyncio.sleep(1)
     os._exit(0)  # systemd restarts us on the new code
 
@@ -1039,9 +1044,24 @@ async def run_tg_listener():
         await asyncio.sleep(30)
 
 
+async def delete_later(msg_id, secs):
+    await asyncio.sleep(secs)
+    try:
+        await tg("deleteMessage", chat_id=kv_get("owner_chat_id"), message_id=int(msg_id))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def startup_report():
-    await asyncio.sleep(20)
-    await send(f"📡 radar started — {await version()}\n\n" + status_text())
+    """Short-lived: the 'updated/restarting' note and this report delete themselves after 2 min.
+    Real problems still show up as separate warnings, and /status works anytime."""
+    await asyncio.sleep(60)  # give every watcher (incl. the first on-chain scan) time to report in
+    old = kv_get("delete_after_restart")
+    kv_set("delete_after_restart", "")
+    mid = await send(f"📡 radar restarted — {await version()}\n\n" + status_text())
+    for m in (old, mid):
+        if m:
+            asyncio.create_task(delete_later(m, 120))
 
 
 async def main():
