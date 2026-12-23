@@ -584,6 +584,10 @@ async def check_venues(sym):
 # ---------------------------------------------------------------- alerting
 async def alert(exchange, source, sym, title, url, krw, ref_price=None):
     t_detect = time.time()
+    if (source == "wallet" or source.startswith("chain")) and (
+            is_seen(f"alert:{exchange}:announce:{sym}") or sym in LISTED.get(exchange, set())):
+        log.info("skip %s %s %s: already announced/listed", exchange, source, sym)
+        return  # 'early' signals are worthless once the listing is announced
     kind = "announce" if source in ("notice", "telegram") else source
     key = f"alert:{exchange}:{kind}:{sym}"
     if is_seen(key):
