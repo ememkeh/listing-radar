@@ -351,6 +351,7 @@ HELP = (
     "listing radar 📡\n\n"
     "/status — are all watchers alive\n"
     "/stats — how past alerts performed (+5m / +15m / +60m)\n"
+    "/feedlog — last listing-feed events (connects, drops, messages received)\n"
     "/results — last 20 alerts with outcomes + summary (+10% hit rate, avg move, pre-pump flags)\n"
     "/test — send a sample alert\n"
     "/update — pull the latest version now (also checks every 5 min)\n"
@@ -390,6 +391,9 @@ async def telegram_loop():
                     continue
                 if text.startswith("/status"):
                     await send(status_text())
+                elif text.startswith("/feedlog"):
+                    import cl_feed
+                    await send(cl_feed.feedlog_text())
                 elif text.lower().lstrip("/").startswith("results"):
                     await send(results_text())
                 elif text.startswith("/stats"):

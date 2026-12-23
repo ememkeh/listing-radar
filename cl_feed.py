@@ -20,6 +20,29 @@ EARLY_TYPES = {"wallet_listing"}
 EXCH = {"upbit": "Upbit", "bithumb": "Bithumb"}
 
 
+def note(event):
+    """Keep the last 15 feed events (connects, drops, messages) for /feedlog."""
+    try:
+        log = json.loads(R.kv_get("feedlog", "[]"))
+    except ValueError:
+        log = []
+    log.append([int(time.time()), str(event)[:160]])
+    R.kv_set("feedlog", json.dumps(log[-15:]))
+
+
+def feedlog_text():
+    try:
+        log = json.loads(R.kv_get("feedlog", "[]"))
+    except ValueError:
+        log = []
+    if not log:
+        return "feed log empty (no events since this version started)."
+    out = ["📜 listing feed — last events (your time)", ""]
+    for ts, ev in reversed(log):
+        out.append(f"{R.datetime.fromtimestamp(ts, R.LAGOS).strftime('%d %b %H:%M:%S')} · {ev}")
+    return "\n".join(out)
+
+
 def key():
     return R.kv_get("key:cryptolisting") or os.environ.get("CL_KEY", "")
 
@@ -55,6 +78,7 @@ async def handle(msg, src):
     if not isinstance(msg, dict):
         return
     mtype = msg.get("type")
+    note(f"msg {mtype} {msg.get('publisher', '')} {msg.get('listingType', '')} {msg.get('ticker', '')}")
     ex = EXCH.get(str(msg.get("publisher", "")).lower())
     if mtype == "listing_details":  # details that arrive after the announcement
         if not ex:
@@ -104,6 +128,7 @@ async def run():
                                             heartbeat=None, timeout=15) as ws:
                 src.ok()
                 R.log.info("cryptolisting: connected")
+                note("connected")
                 while True:
                     # server PINGs every 15s; no frame for 60s = dead line -> reconnect
                     m = await asyncio.wait_for(ws.receive(), timeout=60)
@@ -122,10 +147,12 @@ async def run():
                                     R.aiohttp.WSMsgType.ERROR, R.aiohttp.WSMsgType.CLOSE):
                         raise RuntimeError(f"closed ({ws.close_code} {m.extra or ''})")
         except asyncio.TimeoutError:
+            note("silent 60s — reconnecting")
             src.fail("no ping from feed for 60s — reconnecting")
             await asyncio.sleep(2)
             continue
         except Exception as e:  # noqa: BLE001
+            note(f"dropped: {e}")
             src.fail(e)
             if key() != k:
                 continue  # key changed, reconnect now
