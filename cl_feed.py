@@ -100,29 +100,31 @@ async def run():
             await asyncio.sleep(30)
             continue
         try:
-            async with R.SESSION.ws_connect(URL, headers={"X-API-Key": k}, heartbeat=30,
-                                            timeout=15) as ws:
+            async with R.SESSION.ws_connect(URL, headers={"X-API-Key": k}, autoping=False,
+                                            heartbeat=None, timeout=15) as ws:
                 src.ok()
-
-                async def tick():  # line is alive while open (server pings every 15s)
-                    while not ws.closed:
+                R.log.info("cryptolisting: connected")
+                while True:
+                    # server PINGs every 15s; no frame for 60s = dead line -> reconnect
+                    m = await asyncio.wait_for(ws.receive(), timeout=60)
+                    if m.type == R.aiohttp.WSMsgType.PING:
+                        await ws.pong(m.data)
                         src.ok()
-                        await asyncio.sleep(15)
-
-                ticker = asyncio.create_task(tick())
-                try:
-                    while True:
-                        m = await ws.receive()
-                        if m.type == R.aiohttp.WSMsgType.TEXT:
-                            try:
-                                await handle(json.loads(m.data), src)
-                            except Exception as e:  # noqa: BLE001
-                                R.log.warning("cryptolisting msg error: %s", e)
-                        elif m.type in (R.aiohttp.WSMsgType.CLOSED, R.aiohttp.WSMsgType.CLOSING,
-                                        R.aiohttp.WSMsgType.ERROR, R.aiohttp.WSMsgType.CLOSE):
-                            raise RuntimeError(f"closed ({ws.close_code})")
-                finally:
-                    ticker.cancel()
+                    elif m.type == R.aiohttp.WSMsgType.PONG:
+                        src.ok()
+                    elif m.type == R.aiohttp.WSMsgType.TEXT:
+                        src.ok()
+                        try:
+                            await handle(json.loads(m.data), src)
+                        except Exception as e:  # noqa: BLE001
+                            R.log.warning("cryptolisting msg error: %s", e)
+                    elif m.type in (R.aiohttp.WSMsgType.CLOSED, R.aiohttp.WSMsgType.CLOSING,
+                                    R.aiohttp.WSMsgType.ERROR, R.aiohttp.WSMsgType.CLOSE):
+                        raise RuntimeError(f"closed ({ws.close_code} {m.extra or ''})")
+        except asyncio.TimeoutError:
+            src.fail("no ping from feed for 60s — reconnecting")
+            await asyncio.sleep(2)
+            continue
         except Exception as e:  # noqa: BLE001
             src.fail(e)
             if key() != k:
