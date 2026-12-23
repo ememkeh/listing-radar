@@ -449,6 +449,11 @@ def status_text():
         if s.name.startswith("Listing feed") and not s.last_ok and "not set up" in s.last_error:
             lines.append(f"➖ {s.name}: {s.last_error}")
             continue
+        if s.name.startswith("Listing feed") and s.last_ok and kv_get("cl_key_expires"):
+            days = (int(kv_get("cl_key_expires")) - time.time()) / 86400
+            ago = int(time.time() - s.last_ok)
+            lines.append(f"{'✅' if ago < 60 else '⚠️'} {s.name}: last ok {ago}s ago · key expires in {days:.0f} days")
+            continue
         if s.blocked:
             note = " (Upbit pair watcher still covers Upbit)" if s.name.startswith("Upbit") else ""
             lines.append(f"🚫 {s.name}: site blocks servers (403), retrying every 2 min{note}")

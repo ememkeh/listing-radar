@@ -92,6 +92,16 @@ async def handle(msg, src):
     if mtype == "heartbeat":
         return  # liveness only (every 30s)
     if mtype == "welcome":
+        try:
+            exp = time.time() + float(msg.get("expiresInSecs"))
+            R.kv_set("cl_key_expires", int(exp))
+            left = (exp - time.time()) / 86400
+            if left <= 3 and not R.is_seen(f"cl_expiry_warned:{int(exp) // 86400}"):
+                R.mark_seen(f"cl_expiry_warned:{int(exp) // 86400}")
+                await R.send(f"⏰ listing feed key expires in {left:.1f} days. "
+                             "renew with @CLWebsocket (or I switch you to their free channel).")
+        except (TypeError, ValueError):
+            pass
         note("welcome: " + json.dumps({k: v for k, v in msg.items() if k != "type"})[:150])
         return
     note(f"msg {mtype} {msg.get('publisher', '')} {msg.get('listingType', '')} {msg.get('ticker', '')}")
