@@ -6,7 +6,7 @@ For each listing alert (announcement or new pair):
        for that ticker); MEXC publishes no contracts, so its price must agree with a verified venue
      - any doubt -> blocked, with the reason
   2. skip if it already ran >= cap% in the 30 min before the alert
-  3. simulated limit buy of SIZE USDT, price capped at pre-news price + cap%, filled by walking the
+  3. simulated limit buys of SIZE USDT, one per cap (default +8/+12/+15% over pre-news price), filled by walking the
      real order book at that moment
   4. simulated exit: take-profit / stop-loss on the real best bid, or sell after HOLD seconds,
      walking the real bids; fees both sides
@@ -19,7 +19,8 @@ import time
 import radar as R
 
 PAPER_VENUES = ("Bitget", "MEXC", "Gate")
-DEFAULTS = {"on": 1, "size": 100.0, "cap": 8.0, "tp": 12.0, "sl": 6.0, "hold": 180.0, "fee": 0.1}
+DEFAULTS = {"on": 1, "size": 100.0, "preskip": 8.0, "tp": 12.0, "sl": 6.0, "hold": 180.0, "fee": 0.1}
+DEFAULT_CAPS = "8,12,15"  # every listing is simulated once per cap, side by side
 
 R.DB.execute(
     """CREATE TABLE IF NOT EXISTS paper (
@@ -27,7 +28,20 @@ R.DB.execute(
         venue TEXT, status TEXT, reason TEXT, pre REAL, cap REAL, entry REAL, qty REAL,
         exit REAL, exit_reason TEXT, pnl_pct REAL, pnl_usd REAL, held REAL)"""
 )
+try:
+    R.DB.execute("ALTER TABLE paper ADD COLUMN cap_pct REAL")
+except Exception:  # noqa: BLE001
+    pass  # already there
 R.DB.commit()
+
+
+def caps():
+    raw = R.kv_get("paper:caps") or DEFAULT_CAPS
+    try:
+        out = sorted({float(x) for x in raw.split(",") if x.strip()})
+        return out or [8.0]
+    except ValueError:
+        return [8.0, 12.0, 15.0]
 
 
 def cfg(k):
@@ -227,7 +241,7 @@ async def on_listing(exchange, kind, sym, krw, t_detect):
         if R.is_seen(key):
             return
         R.mark_seen(key)
-        size, capp = cfg("size"), cfg("cap")
+        size, cap_list = cfg("size"), caps()
         books = await asyncio.gather(*(R.safe(book(v, sym)) for v in PAPER_VENUES))
         books = dict(zip(PAPER_VENUES, books))
         lag = time.time() - t_detect
@@ -238,8 +252,9 @@ async def on_listing(exchange, kind, sym, krw, t_detect):
             await R.send(f"📝 PAPER · {exchange} ${sym}: not on Bitget/MEXC/Gate — nothing to simulate")
             return
         ids = await identity(exchange, sym, prices)
+        cap_txt = "/".join(f"+{c:g}%" for c in cap_list)
         lines = [f"📝 PAPER · {exchange} ${sym} ({'KRW' if krw else 'BTC/USDT'}, {kind}) · "
-                 f"${size:.0f}/trade · cap +{capp:.0f}% · book read {lag:.1f}s after detection"]
+                 f"${size:.0f}/trade · caps {cap_txt} · book read {lag:.1f}s after detection"]
         tasks = []
         for v in PAPER_VENUES:
             b = books[v]
@@ -261,68 +276,82 @@ async def on_listing(exchange, kind, sym, krw, t_detect):
             pre = before[-1][2]
             window = [r for r in before if r[0] >= (t_detect - 30 * 60) * 1000]
             ran = (pre / window[0][1] - 1) * 100 if window else 0
-            if ran >= capp:
+            if ran >= cfg("preskip"):
                 _ins(**base, status="blocked", reason=f"already +{ran:.1f}% in 30 min before news", pre=pre)
                 lines.append(f"{v}: 🛑 skipped — already +{ran:.1f}% before the news")
                 continue
-            cap_price = pre * (1 + capp / 100)
-            qty, avg = fill_buy(b[0], size, cap_price)
-            if not qty:
-                now_pct = (prices[v] / pre - 1) * 100
-                _ins(**base, status="missed", reason=f"price already +{now_pct:.1f}% (over cap)", pre=pre, cap=cap_price)
-                lines.append(f"{v}: ⏭ missed — already +{now_pct:.1f}% vs pre-news (cap +{capp:.0f}%)")
-                continue
-            rid = _ins(**base, status="open", reason=ids[v][1], pre=pre, cap=cap_price, entry=avg, qty=qty)
-            lines.append(f"{v}: ✅ would buy @ {R.fmt_price(avg)} ({(avg / pre - 1) * 100:+.1f}% vs pre-news) — {ids[v][1]}")
-            tasks.append(simulate(rid, v, sym, qty, avg))
+            now_pct = (prices[v] / pre - 1) * 100
+            parts = []
+            for c in cap_list:  # same order book, one simulated order per cap
+                cap_price = pre * (1 + c / 100)
+                qty, avg = fill_buy(b[0], size, cap_price)
+                if not qty:
+                    _ins(**base, status="missed", reason=f"price already +{now_pct:.1f}% (over cap)",
+                         pre=pre, cap=cap_price, cap_pct=c)
+                    parts.append(f"+{c:g}% ⏭")
+                    continue
+                rid = _ins(**base, status="open", reason=ids[v][1], pre=pre, cap=cap_price, cap_pct=c,
+                           entry=avg, qty=qty)
+                parts.append(f"+{c:g}% ✅ {R.fmt_price(avg)} ({(avg / pre - 1) * 100:+.1f}%)")
+                tasks.append((c, simulate(rid, v, sym, qty, avg)))
+            lines.append(f"{v} (now {now_pct:+.1f}% vs pre-news): " + " · ".join(parts))
         await R.send("\n".join(lines))
         if tasks:
-            res = [r for r in await asyncio.gather(*tasks) if r]
-            if res:
-                out = [f"📝 PAPER result · {exchange} ${sym}"]
-                for v, pct, pnl, why, held in res:
-                    out.append(f"{v}: {pct:+.1f}% (${pnl:+.2f}) · {why} after {held:.0f}s")
+            res = await asyncio.gather(*(t for _, t in tasks))
+            out = [f"📝 PAPER result · {exchange} ${sym} ({kind})"]
+            for (c, _), r in zip(tasks, res):
+                if r:
+                    v, pct, pnl, why, held = r
+                    out.append(f"{v} cap +{c:g}%: {pct:+.1f}% (${pnl:+.2f}) · {why} after {held:.0f}s")
+            if len(out) > 1:
                 await R.send("\n".join(out))
     except Exception as e:  # noqa: BLE001
         R.log.warning("paper %s %s: %s", exchange, sym, e)
 
 
 # ------------------------------------------------------------------ /paper and /paperset
+def _line(label, rs):
+    closed = [r for r in rs if r["status"] == "closed"]
+    missed = sum(1 for r in rs if r["status"] == "missed")
+    if not closed and not missed:
+        return None
+    wins = sum(1 for r in closed if r["pnl_pct"] > 0)
+    tot = sum(r["pnl_usd"] for r in closed)
+    avg = sum(r["pnl_pct"] for r in closed) / len(closed) if closed else 0
+    return f"{label}: {len(closed)} trades · {wins} wins · avg {avg:+.1f}% · ${tot:+.2f} · {missed} missed"
+
+
 def summary():
-    rows = R.DB.execute("SELECT venue, status, reason, pnl_pct, pnl_usd, krw FROM paper").fetchall()
+    cur = R.DB.execute("SELECT venue, status, reason, pnl_pct, pnl_usd, krw, kind, cap_pct FROM paper")
+    cols = [c[0] for c in cur.description]
+    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    settings = (f"settings: ${cfg('size'):.0f}/trade · caps {', '.join(f'+{c:g}%' for c in caps())} · "
+                f"TP +{cfg('tp'):g}% · SL -{cfg('sl'):g}% · hold {cfg('hold'):g}s · skip if pre-ran ≥{cfg('preskip'):g}% · "
+                f"fee {cfg('fee')}%/side · {'ON' if cfg('on') else 'OFF'}")
     if not rows:
-        return ("📝 paper trading: no listings simulated yet.\n"
-                f"settings: ${cfg('size'):.0f}/trade · cap +{cfg('cap'):.0f}% · TP +{cfg('tp'):.0f}% · "
-                f"SL -{cfg('sl'):.0f}% · hold {cfg('hold'):.0f}s · fee {cfg('fee')}%/side · {'ON' if cfg('on') else 'OFF'}")
-    out = ["📝 paper trading scoreboard (simulated, no real money)", ""]
-    for v in PAPER_VENUES:
-        vr = [r for r in rows if r[0] == v]
-        closed = [r for r in vr if r[1] == "closed"]
-        if not vr:
+        return "📝 paper trading: no listings simulated yet.\n" + settings
+    out = ["📝 paper trading scoreboard (simulated, no real money)"]
+    for kind, title in (("announcement", "📣 ANNOUNCEMENT trades (the main strategy)"),
+                        ("pair opened", "🔔 TRADING-OPEN trades (for comparison)")):
+        kr = [r for r in rows if r["kind"] == kind]
+        if not kr:
             continue
-        wins = sum(1 for r in closed if r[3] > 0)
-        tot = sum(r[4] for r in closed)
-        avg = sum(r[3] for r in closed) / len(closed) if closed else 0
-        out.append(f"{v}: {len(closed)} trades · {wins} wins · avg {avg:+.1f}% · total ${tot:+.2f} · "
-                   f"{sum(1 for r in vr if r[1] == 'missed')} missed · {sum(1 for r in vr if r[1] == 'blocked')} blocked")
-    krw = [r for r in rows if r[1] == "closed" and r[5]]
-    if krw:
-        out.append(f"\nKRW listings only: {len(krw)} trades · total ${sum(r[4] for r in krw):+.2f}")
+        out += ["", title]
+        for c in sorted({r["cap_pct"] for r in kr if r["cap_pct"] is not None}):
+            for v in PAPER_VENUES:
+                ln = _line(f"cap +{c:g}% · {v}", [r for r in kr if r["cap_pct"] == c and r["venue"] == v])
+                if ln:
+                    out.append(ln)
+        old = [r for r in kr if r["cap_pct"] is None and r["status"] in ("closed", "missed")]
+        if old:
+            out.append(_line("older trades (single +8% cap)", old))
     reasons = {}
     for r in rows:
-        if r[1] == "blocked":
-            reasons[r[2]] = reasons.get(r[2], 0) + 1
+        if r["status"] == "blocked":
+            reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
     if reasons:
         out.append("\nblocked because: " + " · ".join(f"{k} ({n})" for k, n in sorted(reasons.items(), key=lambda x: -x[1])[:4]))
-    last = R.DB.execute("SELECT ts, exchange, sym, venue, status, pnl_pct, exit_reason FROM paper "
-                        "WHERE status IN ('closed','missed') ORDER BY id DESC LIMIT 8").fetchall()
-    if last:
-        out.append("\nlast:")
-        for ts, ex, sym, v, st, pct, why in last:
-            d = R.datetime.fromtimestamp(ts, R.LAGOS).strftime("%d %b %H:%M")
-            out.append(f"{d} {ex} ${sym} {v}: " + (f"{pct:+.1f}% ({why})" if st == "closed" else "missed (over cap)"))
-    out.append(f"\nsettings: ${cfg('size'):.0f} · cap +{cfg('cap'):.0f}% · TP +{cfg('tp'):.0f}% · SL -{cfg('sl'):.0f}% · "
-               f"hold {cfg('hold'):.0f}s · /paperset to change")
+    out.append("\n" + settings)
     return "\n".join(out)
 
 
@@ -332,7 +361,16 @@ async def handle_command(text):
         await R.send(summary())
         return True
     if parts[0] == "/paperset":
-        if len(parts) == 3 and parts[1] in DEFAULTS:
+        if len(parts) == 3 and parts[1] == "caps":
+            try:
+                vals = sorted({float(x) for x in parts[2].split(",")})
+                assert vals and all(0 < x <= 50 for x in vals)
+            except (ValueError, AssertionError):
+                await R.send("caps must be numbers like 8,12,15")
+                return True
+            R.kv_set("paper:caps", ",".join(f"{x:g}" for x in vals))
+            await R.send(f"paper caps → {', '.join(f'+{x:g}%' for x in vals)}")
+        elif len(parts) == 3 and parts[1] in DEFAULTS:
             val = {"on": "1", "off": "0"}.get(parts[2], parts[2])
             try:
                 float(val)
@@ -342,7 +380,7 @@ async def handle_command(text):
             R.kv_set(f"paper:{parts[1]}", val)
             await R.send(f"paper {parts[1]} → {val}")
         else:
-            await R.send("usage: /paperset size|cap|tp|sl|hold|fee NUMBER   or   /paperset on on|off\n"
-                         "e.g. /paperset tp 15  ·  /paperset hold 120")
+            await R.send("usage: /paperset caps 8,12,15 · /paperset size|tp|sl|hold|preskip|fee NUMBER · "
+                         "/paperset on on|off\ne.g. /paperset tp 15  ·  /paperset caps 10,15,20")
         return True
     return False
