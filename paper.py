@@ -19,8 +19,10 @@ import time
 import radar as R
 
 PAPER_VENUES = ("Bitget", "MEXC", "Gate")
-DEFAULTS = {"on": 1, "size": 100.0, "preskip": 8.0, "tp": 12.0, "sl": 6.0, "hold": 180.0, "fee": 0.1}
-DEFAULT_CAPS = "8,12,15"  # every listing is simulated once per cap, side by side
+DEFAULTS = {"on": 1, "size": 100.0, "preskip": 25.0, "tp": 12.0, "sl": 6.0, "hold": 180.0, "fee": 0.1,
+            "grace": 30.0, "hardsl": 15.0}
+DEFAULT_CAPS = "10,20"     # max entry price over pre-news, one simulated order per cap
+DEFAULT_DELAYS = "0,30,60"  # seconds after the news to enter: instant vs waiting for the bot spike to cool
 
 R.DB.execute(
     """CREATE TABLE IF NOT EXISTS paper (
@@ -28,10 +30,11 @@ R.DB.execute(
         venue TEXT, status TEXT, reason TEXT, pre REAL, cap REAL, entry REAL, qty REAL,
         exit REAL, exit_reason TEXT, pnl_pct REAL, pnl_usd REAL, held REAL)"""
 )
-try:
-    R.DB.execute("ALTER TABLE paper ADD COLUMN cap_pct REAL")
-except Exception:  # noqa: BLE001
-    pass  # already there
+for _col in ("cap_pct REAL", "delay_s REAL"):
+    try:
+        R.DB.execute(f"ALTER TABLE paper ADD COLUMN {_col}")
+    except Exception:  # noqa: BLE001
+        pass  # already there
 R.DB.commit()
 
 
@@ -42,6 +45,14 @@ def caps():
         return out or [8.0]
     except ValueError:
         return [8.0, 12.0, 15.0]
+
+
+def delays():
+    raw = R.kv_get("paper:delays") or DEFAULT_DELAYS
+    try:
+        return sorted({float(x) for x in raw.split(",") if x.strip()}) or [0.0]
+    except ValueError:
+        return [0.0, 30.0, 60.0]
 
 
 def cfg(k):
@@ -188,6 +199,7 @@ async def identity(exchange, sym, prices):
 # ------------------------------------------------------------------ one simulated trade
 async def simulate(row_id, venue, sym, qty, entry):
     tp, sl, hold, fee = cfg("tp"), cfg("sl"), cfg("hold"), cfg("fee") / 100
+    grace, hardsl = cfg("grace"), cfg("hardsl")
     start = time.time()
     reason, exit_px = "time", None
     while time.time() - start < hold:
@@ -202,8 +214,10 @@ async def simulate(row_id, venue, sym, qty, entry):
         if best >= entry * (1 + tp / 100):
             reason, exit_px = "take-profit", fill_sell(bids, qty)
             break
-        if best <= entry * (1 - sl / 100):
-            reason, exit_px = "stop-loss", fill_sell(bids, qty)
+        # first `grace` seconds: only an emergency stop (the bot spike whipsaws), then the normal stop
+        stop = hardsl if time.time() - start < grace else sl
+        if best <= entry * (1 - stop / 100):
+            reason, exit_px = ("emergency stop" if stop == hardsl else "stop-loss"), fill_sell(bids, qty)
             break
     if exit_px is None:
         try:
@@ -232,16 +246,61 @@ def _ins(**k):
     return cur.lastrowid
 
 
+async def _entries(exchange, kind, sym, krw, v, pre, delay, t_detect, first_book):
+    """Place the simulated orders for one exchange at one entry time; return [(label, coroutine|None, note)]."""
+    if delay > 0:
+        wait = t_detect + delay - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        b = await R.safe(book(v, sym))
+    else:
+        b = first_book
+    out = []
+    if not b or not b[0]:
+        for c in caps():
+            out.append((f"{delay:g}s/+{c:g}%", None, "no book"))
+        return out
+    now_pct = (b[0][0][0] / pre - 1) * 100
+    base = dict(ts=int(time.time()), exchange=exchange, kind=kind, sym=sym, krw=int(krw), venue=v, delay_s=delay)
+    for c in caps():
+        qty, avg = fill_buy(b[0], cfg("size"), pre * (1 + c / 100))
+        label = f"{delay:g}s/+{c:g}%"
+        if not qty:
+            _ins(**base, status="missed", reason=f"price +{now_pct:.1f}% at entry (over cap)", pre=pre,
+                 cap=pre * (1 + c / 100), cap_pct=c)
+            out.append((label, None, f"⏭ (+{now_pct:.0f}%)"))
+            continue
+        rid = _ins(**base, status="open", reason="", pre=pre, cap=pre * (1 + c / 100), cap_pct=c, entry=avg, qty=qty)
+        out.append((label, simulate(rid, v, sym, qty, avg), f"in {(avg / pre - 1) * 100:+.1f}%"))
+    return out
+
+
+async def _run_venue(exchange, kind, sym, krw, v, pre, t_detect, first_book):
+    plans = await asyncio.gather(*(_entries(exchange, kind, sym, krw, v, pre, d, t_detect, first_book)
+                                   for d in delays()))
+    flat = [x for p in plans for x in p]
+    results = await asyncio.gather(*(co for _, co, _ in flat if co))
+    it = iter(results)
+    parts = []
+    for label, co, note in flat:
+        if co is None:
+            parts.append(f"{label} {note}")
+        else:
+            r = next(it)
+            parts.append(f"{label} {note} → {r[1]:+.1f}% ({r[3]})" if r else f"{label} {note} → error")
+    return f"{v}:\n  " + "\n  ".join(parts)
+
+
 async def on_listing(exchange, kind, sym, krw, t_detect):
-    """Called right after a listing alert goes out."""
-    if not cfg("on"):
+    """Called right after a listing alert goes out. Only KRW announcements are simulated (data: BTC/USDT-only
+    listings and trading-open entries kept losing)."""
+    if not cfg("on") or kind != "announcement" or not krw:
         return
     try:
         key = f"paper:{exchange}:{sym}:{kind}"
         if R.is_seen(key):
             return
         R.mark_seen(key)
-        size, cap_list = cfg("size"), caps()
         books = await asyncio.gather(*(R.safe(book(v, sym)) for v in PAPER_VENUES))
         books = dict(zip(PAPER_VENUES, books))
         lag = time.time() - t_detect
@@ -252,12 +311,11 @@ async def on_listing(exchange, kind, sym, krw, t_detect):
             await R.send(f"📝 PAPER · {exchange} ${sym}: not on Bitget/MEXC/Gate — nothing to simulate")
             return
         ids = await identity(exchange, sym, prices)
-        cap_txt = "/".join(f"+{c:g}%" for c in cap_list)
-        lines = [f"📝 PAPER · {exchange} ${sym} ({'KRW' if krw else 'BTC/USDT'}, {kind}) · "
-                 f"${size:.0f}/trade · caps {cap_txt} · book read {lag:.1f}s after detection"]
-        tasks = []
+        head = (f"📝 PAPER · {exchange} ${sym} (KRW announcement) · ${cfg('size'):.0f}/order · "
+                f"entries {', '.join(f'{d:g}s' for d in delays())} × caps {', '.join(f'+{c:g}%' for c in caps())} · "
+                f"book read {lag:.1f}s after news")
+        lines, jobs = [head], []
         for v in PAPER_VENUES:
-            b = books[v]
             base = dict(ts=int(time.time()), exchange=exchange, kind=kind, sym=sym, krw=int(krw), venue=v)
             if not prices.get(v):
                 lines.append(f"{v}: not listed")
@@ -280,31 +338,13 @@ async def on_listing(exchange, kind, sym, krw, t_detect):
                 _ins(**base, status="blocked", reason=f"already +{ran:.1f}% in 30 min before news", pre=pre)
                 lines.append(f"{v}: 🛑 skipped — already +{ran:.1f}% before the news")
                 continue
-            now_pct = (prices[v] / pre - 1) * 100
-            parts = []
-            for c in cap_list:  # same order book, one simulated order per cap
-                cap_price = pre * (1 + c / 100)
-                qty, avg = fill_buy(b[0], size, cap_price)
-                if not qty:
-                    _ins(**base, status="missed", reason=f"price already +{now_pct:.1f}% (over cap)",
-                         pre=pre, cap=cap_price, cap_pct=c)
-                    parts.append(f"+{c:g}% ⏭")
-                    continue
-                rid = _ins(**base, status="open", reason=ids[v][1], pre=pre, cap=cap_price, cap_pct=c,
-                           entry=avg, qty=qty)
-                parts.append(f"+{c:g}% ✅ {R.fmt_price(avg)} ({(avg / pre - 1) * 100:+.1f}%)")
-                tasks.append((c, simulate(rid, v, sym, qty, avg)))
-            lines.append(f"{v} (now {now_pct:+.1f}% vs pre-news): " + " · ".join(parts))
+            lines.append(f"{v}: ✅ {why} · now {(prices[v] / pre - 1) * 100:+.1f}% vs pre-news"
+                         + (f" (ran +{ran:.1f}% in the 30 min before)" if ran >= 5 else ""))
+            jobs.append(_run_venue(exchange, kind, sym, krw, v, pre, t_detect, books[v]))
         await R.send("\n".join(lines))
-        if tasks:
-            res = await asyncio.gather(*(t for _, t in tasks))
-            out = [f"📝 PAPER result · {exchange} ${sym} ({kind})"]
-            for (c, _), r in zip(tasks, res):
-                if r:
-                    v, pct, pnl, why, held = r
-                    out.append(f"{v} cap +{c:g}%: {pct:+.1f}% (${pnl:+.2f}) · {why} after {held:.0f}s")
-            if len(out) > 1:
-                await R.send("\n".join(out))
+        if jobs:
+            res = await asyncio.gather(*jobs)
+            await R.send(f"📝 PAPER result · {exchange} ${sym} (entry delay / cap → result)\n" + "\n".join(res))
     except Exception as e:  # noqa: BLE001
         R.log.warning("paper %s %s: %s", exchange, sym, e)
 
@@ -322,29 +362,37 @@ def _line(label, rs):
 
 
 def summary():
-    cur = R.DB.execute("SELECT venue, status, reason, pnl_pct, pnl_usd, krw, kind, cap_pct FROM paper")
+    cur = R.DB.execute("SELECT venue, status, reason, pnl_pct, pnl_usd, krw, kind, cap_pct, delay_s FROM paper")
     cols = [c[0] for c in cur.description]
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-    settings = (f"settings: ${cfg('size'):.0f}/trade · caps {', '.join(f'+{c:g}%' for c in caps())} · "
-                f"TP +{cfg('tp'):g}% · SL -{cfg('sl'):g}% · hold {cfg('hold'):g}s · skip if pre-ran ≥{cfg('preskip'):g}% · "
-                f"fee {cfg('fee')}%/side · {'ON' if cfg('on') else 'OFF'}")
+    settings = (f"settings: ${cfg('size'):.0f}/order · entries {', '.join(f'{d:g}s' for d in delays())} · "
+                f"caps {', '.join(f'+{c:g}%' for c in caps())} · TP +{cfg('tp'):g}% · SL -{cfg('sl'):g}% "
+                f"(only -{cfg('hardsl'):g}% in first {cfg('grace'):g}s) · hold {cfg('hold'):g}s · "
+                f"skip if pre-ran ≥{cfg('preskip'):g}% · KRW announcements only · {'ON' if cfg('on') else 'OFF'}")
     if not rows:
         return "📝 paper trading: no listings simulated yet.\n" + settings
-    out = ["📝 paper trading scoreboard (simulated, no real money)"]
-    for kind, title in (("announcement", "📣 ANNOUNCEMENT trades (the main strategy)"),
-                        ("pair opened", "🔔 TRADING-OPEN trades (for comparison)")):
-        kr = [r for r in rows if r["kind"] == kind]
-        if not kr:
-            continue
-        out += ["", title]
-        for c in sorted({r["cap_pct"] for r in kr if r["cap_pct"] is not None}):
-            for v in PAPER_VENUES:
-                ln = _line(f"cap +{c:g}% · {v}", [r for r in kr if r["cap_pct"] == c and r["venue"] == v])
-                if ln:
-                    out.append(ln)
-        old = [r for r in kr if r["cap_pct"] is None and r["status"] in ("closed", "missed")]
-        if old:
-            out.append(_line("older trades (single +8% cap)", old))
+    out = ["📝 paper trading scoreboard (simulated, no real money)", "", "📣 KRW ANNOUNCEMENTS — by entry delay / cap"]
+    new = [r for r in rows if r["kind"] == "announcement" and r["delay_s"] is not None and r["krw"]]
+    combos = sorted({(r["delay_s"], r["cap_pct"]) for r in new if r["cap_pct"] is not None})
+    best = None
+    for d, c in combos:
+        for v in PAPER_VENUES:
+            rs = [r for r in new if r["delay_s"] == d and r["cap_pct"] == c and r["venue"] == v]
+            ln = _line(f"{d:g}s / +{c:g}% · {v}", rs)
+            if ln:
+                out.append(ln)
+                tot = sum(r["pnl_usd"] for r in rs if r["status"] == "closed")
+                if best is None or tot > best[0]:
+                    best = (tot, f"{d:g}s / +{c:g}% on {v}")
+    if best and len(combos) > 1:
+        out.append(f"\n🏆 best so far: {best[1]} (${best[0]:+.2f})")
+    old = [r for r in rows if r["delay_s"] is None and r["status"] in ("closed", "missed")]
+    if old:
+        out.append("\nbefore this version (instant entry, BTC/USDT + trading-open included):")
+        for kind in ("announcement", "pair opened"):
+            ln = _line(f"  {kind}", [r for r in old if r["kind"] == kind])
+            if ln:
+                out.append(ln)
     reasons = {}
     for r in rows:
         if r["status"] == "blocked":
@@ -361,7 +409,16 @@ async def handle_command(text):
         await R.send(summary())
         return True
     if parts[0] == "/paperset":
-        if len(parts) == 3 and parts[1] == "caps":
+        if len(parts) == 3 and parts[1] == "delays":
+            try:
+                vals = sorted({float(x) for x in parts[2].split(",")})
+                assert vals and all(0 <= x <= 600 for x in vals)
+            except (ValueError, AssertionError):
+                await R.send("delays must be seconds like 0,30,60")
+                return True
+            R.kv_set("paper:delays", ",".join(f"{x:g}" for x in vals))
+            await R.send(f"paper entry delays → {', '.join(f'{x:g}s' for x in vals)}")
+        elif len(parts) == 3 and parts[1] == "caps":
             try:
                 vals = sorted({float(x) for x in parts[2].split(",")})
                 assert vals and all(0 < x <= 50 for x in vals)
@@ -380,7 +437,7 @@ async def handle_command(text):
             R.kv_set(f"paper:{parts[1]}", val)
             await R.send(f"paper {parts[1]} → {val}")
         else:
-            await R.send("usage: /paperset caps 8,12,15 · /paperset size|tp|sl|hold|preskip|fee NUMBER · "
+            await R.send("usage: /paperset caps 10,20 · /paperset delays 0,30,60 · /paperset size|tp|sl|hold|preskip|grace|hardsl|fee NUMBER · "
                          "/paperset on on|off\ne.g. /paperset tp 15  ·  /paperset caps 10,15,20")
         return True
     return False

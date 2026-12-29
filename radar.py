@@ -664,7 +664,7 @@ async def alert(exchange, source, sym, title, url, krw, ref_price=None):
     except Exception as e:  # noqa: BLE001
         log.warning("result log failed: %s", e)
 
-    if source in ("notice", "api"):  # paper trading (simulation only, no orders)
+    if source == "notice" and krw:  # paper trading: KRW announcements only (simulation, no orders)
         try:
             import paper
             asyncio.create_task(paper.on_listing(exchange, "announcement" if source == "notice" else "pair opened",
